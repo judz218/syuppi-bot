@@ -1,7 +1,7 @@
-import worker from "./src/index.js";
+import { processDiscord } from "./src/index.js";
 
 try {
-  await worker.scheduled(null, process.env);
+  await processDiscord(process.env);
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

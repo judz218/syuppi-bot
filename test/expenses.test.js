@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseExpenses } from "../src/expenses.js";
+import { parseExpenseLines, parseExpenses } from "../src/expenses.js";
 
 // UTCでは11月24日、日本時間では11月25日午前0時。
 const message = { id: "991", author: { id: "992" }, timestamp: "2026-11-24T15:00:00Z" };
@@ -32,7 +32,23 @@ test("カテゴリの正式名と読みを解決する", () => {
 
 test("空行や雑談が混在しても元の順序で有効行だけを返す", () => {
   const expected = [...parse("スタバ 800"), ...parse("マツエク 美容 3000")];
-  assert.deepEqual(parse("スタバ 800\r\nこんにちは\n\n寿司 不明 50\nマツエク 美容 3000"), expected);
+  assert.deepEqual(parse("スタバ 800\r\nこんにちは\n\n寿司 50 だった\nマツエク 美容 3000"), expected);
+});
+
+test("空白を含む品目と任意カテゴリを末尾から解釈する", () => {
+  const results = parse("昨日 アイス　カフェ\tラテ しゅみ ４５０円\n\n寿司 不明 50\n美容 100\n7-Eleven コーヒー 120");
+  assert.deepEqual(results.map(({ item, category, amount }) => ({ item, category, amount })), [
+    { item: "アイス カフェ ラテ", category: "趣味費", amount: 450 },
+    { item: "寿司 不明", category: "その他", amount: 50 },
+    { item: "美容", category: "その他", amount: 100 },
+    { item: "7-Eleven コーヒー", category: "その他", amount: 120 }
+  ]);
+  assert.equal(results[0].expenseDate, "2026-11-24");
+});
+
+test("先頭の空行と不正な行を含めて1始まりの元の行番号を保持する", () => {
+  const lines = parseExpenseLines({ ...message, content: "\r\nスタバ 800\r雑談\n\nカフェ ラテ 300" });
+  assert.deepEqual(lines.map(line => line.lineNumber), [2, 5]);
 });
 
 test("質問の後続行もまとめて除外する", () => {

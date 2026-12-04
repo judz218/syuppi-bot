@@ -1,9 +1,4 @@
-import { categoryAliases, defaultCategory } from "./categories.js";
-
-const categories = new Map();
-for (const [name, aliases] of Object.entries(categoryAliases)) {
-  for (const label of [name, ...aliases]) categories.set(label.normalize("NFKC"), name);
-}
+import { defaultCategory, resolveCategory } from "./categories.js";
 
 const tokyoDate = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit"
@@ -37,33 +32,41 @@ function resolveDate(token, postedDate) {
 
 function parseLine(line, postedDate) {
   const words = line.trim().split(/\s+/u);
-  let expenseDate = postedDate;
-  if (words[0] === "昨日" || /^\d+[/-]/.test(words[0])) {
-    expenseDate = resolveDate(words.shift(), postedDate);
-  }
-  if (!expenseDate || (words.length !== 2 && words.length !== 3)) return null;
-  const [item] = words;
-  if (/^[?？]/.test(item)) return null;
-  const category = words.length === 3 ? categories.get(words[1]) : defaultCategory;
-  const match = /^¥?(\d{1,3}(?:,\d{3})+|\d+)円?$/.exec(words.at(-1));
-  if (!category || !match) return null;
+  const match = /^¥?(\d{1,3}(?:,\d{3})+|\d+)円?$/.exec(words.pop());
+  if (!match || words.length === 0) return null;
   const amount = Number(match[1].replaceAll(",", ""));
   if (!Number.isSafeInteger(amount) || amount <= 0) return null;
-  return { expenseDate, item, category, amount };
+
+  let expenseDate = postedDate;
+  if (words[0] === "昨日" || /^\d+(?:\/|-\d)/.test(words[0])) {
+    expenseDate = resolveDate(words.shift(), postedDate);
+  }
+  if (!expenseDate || !words.length || /^[?？]/.test(words[0])) return null;
+
+  const category = words.length > 1 ? resolveCategory(words.at(-1)) : undefined;
+  if (category) words.pop();
+  const item = words.join(" ");
+  return { expenseDate, item, category: category ?? defaultCategory, amount };
 }
 
-export function parseExpenses(message) {
-  const content = message.content?.normalize("NFKC").trim();
-  if (!content || content.startsWith("?")) return [];
+export function parseExpenseLines(message) {
+  const content = message.content?.normalize("NFKC");
+  if (!content || content.trimStart().startsWith("?")) return [];
   const instant = new Date(message.timestamp);
   if (!message.timestamp || !Number.isFinite(instant.getTime())) return [];
   const postedDate = tokyoDate.format(instant);
   const expenses = [];
-  for (const line of content.split(/\r\n|[\r\n]/u)) {
+  const lines = content.split(/\r\n|[\r\n]/u);
+  for (const [index, line] of lines.entries()) {
     const expense = parseLine(line, postedDate);
     if (expense) expenses.push({
-      messageId: message.id, userId: message.author.id, ...expense, postedAt: message.timestamp
+      messageId: message.id, lineNumber: index + 1, userId: message.author.id,
+      ...expense, postedAt: message.timestamp
     });
   }
   return expenses;
+}
+
+export function parseExpenses(message) {
+  return parseExpenseLines(message).map(({ lineNumber, ...expense }) => expense);
 }

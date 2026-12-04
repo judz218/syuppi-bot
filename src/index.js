@@ -1,4 +1,5 @@
-import { parseExpenses } from "./expenses.js";
+import { parseExpenseLines } from "./expenses.js";
+import { saveExpenseMessages } from "./expense-store.js";
 
 export async function readMessages(env) {
   const token = env.DISCORD_BOT_TOKEN?.trim();
@@ -18,10 +19,18 @@ export async function readMessages(env) {
     && !m.author.bot && !m.webhook_id && (m.type === 0 || m.type === 19));
 }
 
+export async function processDiscord(env, { save = false } = {}) {
+  if (save && !env.DB) throw new Error("D1 バインディング DB が必要です。");
+  const messages = await readMessages(env);
+  const entries = messages.map(message => ({ message, expenses: parseExpenseLines(message) }));
+  const expenseCount = entries.reduce((total, entry) => total + entry.expenses.length, 0);
+  const savedCount = save ? await saveExpenseMessages(env.DB, entries) : null;
+  const saveSummary = save ? `、新規保存 ${savedCount} 件` : "";
+  console.log(`対象投稿 ${messages.length} 件、本文あり ${messages.filter(m => m.content).length} 件、出費 ${expenseCount} 件${saveSummary}`);
+}
+
 export default {
   async scheduled(controller, env) {
-    const messages = await readMessages(env);
-    const expenses = messages.flatMap(parseExpenses);
-    console.log(`対象投稿 ${messages.length} 件、本文あり ${messages.filter(m => m.content).length} 件、出費 ${expenses.length} 件`);
+    await processDiscord(env, { save: true });
   }
 };
