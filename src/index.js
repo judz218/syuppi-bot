@@ -1,6 +1,7 @@
 import { createDiscordClient } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
 import { syncDiscord } from "./discord-sync.js";
+import { sendExpenseNotifications } from "./expense-notifications.js";
 
 export async function readMessages(env) {
   const client = createDiscordClient(env);
@@ -15,6 +16,8 @@ export async function processDiscord(env) {
 
 export default {
   async scheduled(controller, env) {
-    await syncDiscord(env);
+    const now = controller?.scheduledTime ?? Date.now();
+    const synced = await syncDiscord(env, now, { notifications: true });
+    if (synced) await sendExpenseNotifications(env, synced.client, now, synced.readyForReport);
   }
 };

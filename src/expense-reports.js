@@ -8,7 +8,7 @@ function requireDay(day) {
   throw new RangeError("出費日の指定は実在する日付（YYYY-MM-DD）にしてください。");
 }
 
-async function readTotals(db, { from, to, item, category, userId }) {
+async function readTotals(db, { from, to, item, category, userId, channelId, months }) {
   const conditions = ["deleted_at IS NULL"];
   const values = [];
   if (from !== undefined) {
@@ -35,6 +35,14 @@ async function readTotals(db, { from, to, item, category, userId }) {
   if (userId !== undefined) {
     conditions.push("user_id = ?");
     values.push(userId);
+  }
+  if (channelId !== undefined) {
+    conditions.push("channel_id = ?");
+    values.push(channelId);
+  }
+  if (months !== undefined) {
+    conditions.push("substr(expense_date, 1, 7) IN (SELECT value FROM json_each(?))");
+    values.push(JSON.stringify(months));
   }
 
   const { results } = await db.prepare(`
@@ -84,40 +92,58 @@ function compareTotals(currentTotal, previousTotal) {
   };
 }
 
-export async function compareExpenseMonth(db, month, { item, category, userId } = {}) {
-  if (typeof month !== "string" || !/^\d{4}-\d{2}$/.test(month) || month.startsWith("0000-")) {
-    throw new RangeError("対象月は YYYY-MM で指定してください。");
+export function shiftMonth(month, offset) {
+  const date = requireDay(`${month}-01`);
+  date.setUTCMonth(date.getUTCMonth() + offset);
+  return date.toISOString().slice(0, 7);
+}
+
+export function lastDayOfMonth(month) {
+  const date = requireDay(`${month}-01`);
+  date.setUTCMonth(date.getUTCMonth() + 1, 0);
+  return date.toISOString().slice(0, 10);
+}
+
+export async function getMonthBreakdown(db, months, filters = {}) {
+  if (months.length === 0) return new Map();
+  const ordered = [...new Set(months)].sort();
+  const rows = await readTotals(db, { ...filters, months: ordered,
+    from: `${ordered[0]}-01`, to: lastDayOfMonth(ordered.at(-1)) });
+  const breakdown = new Map();
+  for (const { month, category, total } of rows) {
+    const monthTotals = breakdown.get(month) ?? { total: 0, categories: new Map() };
+    monthTotals.total = addYen(monthTotals.total, total);
+    monthTotals.categories.set(category, addYen(monthTotals.categories.get(category) ?? 0, total));
+    breakdown.set(month, monthTotals);
   }
-  const previousDay = requireDay(`${month}-01`);
-  const lastDay = new Date(previousDay);
-  previousDay.setUTCDate(0);
-  lastDay.setUTCMonth(lastDay.getUTCMonth() + 1, 0);
+  return breakdown;
+}
 
-  const previousMonth = previousDay.toISOString().slice(0, 7);
-  const from = `${previousMonth}-01`;
-  const to = lastDay.toISOString().slice(0, 10);
-  const rows = await readTotals(db, { from, to, item, category, userId });
-
-  const totals = new Map();
-  const categories = new Map();
-  for (const row of rows) {
-    totals.set(row.month, addYen(totals.get(row.month) ?? 0, row.total));
-    const categoryTotals = categories.get(row.category) ?? new Map();
-    categoryTotals.set(row.month, addYen(categoryTotals.get(row.month) ?? 0, row.total));
-    categories.set(row.category, categoryTotals);
-  }
-
-  const currentTotal = totals.get(month) ?? 0;
-  const previousTotal = totals.get(previousMonth) ?? 0;
+export function compareMonthBreakdown(breakdown, month, previousMonth) {
+  const current = breakdown.get(month);
+  const previous = breakdown.get(previousMonth);
+  const currentTotal = current?.total ?? 0;
+  const previousTotal = previous?.total ?? 0;
+  // Preserve the earlier month's category ordering for existing report callers.
+  const categories = new Set([...(previous?.categories.keys() ?? []), ...(current?.categories.keys() ?? [])]);
   return {
     month,
     previousMonth,
     ...compareTotals(currentTotal, previousTotal),
-    previousHasData: totals.has(previousMonth),
+    previousHasData: previous !== undefined,
     exceedsPrevious: currentTotal > previousTotal,
-    byCategory: Array.from(categories, ([category, categoryTotals]) => ({
+    byCategory: Array.from(categories, category => ({
       category,
-      ...compareTotals(categoryTotals.get(month) ?? 0, categoryTotals.get(previousMonth) ?? 0)
+      ...compareTotals(current?.categories.get(category) ?? 0, previous?.categories.get(category) ?? 0)
     }))
   };
+}
+
+export async function compareExpenseMonth(db, month, { item, category, userId, channelId } = {}) {
+  if (typeof month !== "string" || !/^\d{4}-\d{2}$/.test(month) || month.startsWith("0000-")) {
+    throw new RangeError("対象月は YYYY-MM で指定してください。");
+  }
+  const previousMonth = shiftMonth(month, -1);
+  const breakdown = await getMonthBreakdown(db, [previousMonth, month], { item, category, userId, channelId });
+  return compareMonthBreakdown(breakdown, month, previousMonth);
 }

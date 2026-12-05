@@ -1,3 +1,5 @@
+import { deletionCheck, registrationNotice } from "./notification-store.js";
+
 export const recentMessageMs = 7 * 24 * 60 * 60 * 1000;
 
 const trackMessage = `
@@ -54,7 +56,7 @@ export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
   const statements = [];
   const upserts = [];
   const reviewedAt = new Date(checkedAt).toISOString();
-  for (const { message, expenses } of entries) {
+  for (const { message, expenses, notify } of entries) {
     // An empty body can also mean Discord withheld message content.
     const readable = message.content || message.attachments?.length || message.embeds?.length;
     const revision = readable ? messageRevision(message) : null;
@@ -62,8 +64,9 @@ export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
       Date.parse(message.timestamp), revision, Number(expenses.length > 0), checkedAt, checkedAt - recentMessageMs));
     if (revision === null) continue;
 
-    const lines = JSON.stringify(expenses.map(({ lineNumber, expenseDate, item, category, amount }) =>
-      ({ lineNumber, expenseDate, item, category, amount })));
+    const lines = JSON.stringify(expenses.map(({ lineNumber, expenseDate, item, category, categorySpecified, amount }) =>
+      ({ lineNumber, expenseDate, item, category, categorySpecified, amount })));
+    if (notify) statements.push(registrationNotice(db, message, revision, lines, checkedAt));
     statements.push(db.prepare(removeObsoleteLines).bind(message.id, revision, lines, reviewedAt));
     if (expenses.length > 0) {
       upserts.push(statements.length);
@@ -76,9 +79,10 @@ export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
   return upserts.reduce((total, index) => total + results[index].meta.changes, 0);
 }
 
-export async function markMessageDeleted(db, id, checkedAt) {
+export async function markMessageDeleted(db, id, checkedAt, notify = false) {
   const deletedAt = new Date(checkedAt).toISOString();
   await db.batch([
+    ...(notify ? [deletionCheck(db, id, checkedAt)] : []),
     db.prepare("UPDATE discord_messages SET deleted_at = ? WHERE message_id = ? AND deleted_at IS NULL")
       .bind(deletedAt, id),
     db.prepare("UPDATE expenses SET deleted_at = ? WHERE message_id = ? AND deleted_at IS NULL")

@@ -1,25 +1,27 @@
 import { createDiscordClient, isNewer, pageSize } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
 import { markMessageDeleted, messagesToReview, saveExpenseMessages } from "./expense-store.js";
+import { postponeDiscord } from "./notification-store.js";
 
 const maxPages = 3;
 const reviewLimit = 5;
 
-async function syncNewMessages(db, client, state, now) {
+async function syncNewMessages(db, client, state, now, notifications) {
   for (let page = 0; page < maxPages; page++) {
     const messages = await client.list({ before: state.sweep_before_id });
     const last = state.last_message_id;
-    if (state.sweep_high_id === null && last !== null && messages.length > 0 && !isNewer(messages[0].id, last)) return;
+    if (state.sweep_high_id === null && last !== null && messages.length > 0 && !isNewer(messages[0].id, last)) return true;
     const high = state.sweep_high_id ?? messages[0]?.id;
-    if (!high) return;
+    if (!high) return true;
 
     const oldest = messages.at(-1)?.id;
     // Missing READ_MESSAGE_HISTORY can produce an empty list rather than a 403.
     // Do not finish an in-progress sweep on an empty page without proof of visibility.
-    if (!oldest && (await client.list({ limit: 1 })).length === 0) return;
+    if (!oldest && (await client.list({ limit: 1 })).length === 0) return false;
     const finished = messages.length < pageSize || (last !== null && !isNewer(oldest, last));
     const entries = messages.filter(message => (last === null || isNewer(message.id, last)) && client.canRead(message))
-      .map(message => ({ message, expenses: parseExpenseLines(message) }));
+      .map(message => ({ message, expenses: parseExpenseLines(message),
+        notify: notifications && (last !== null || Date.parse(message.timestamp) > state.notification_since) }));
 
     await saveExpenseMessages(db, entries, now);
     const next = {
@@ -36,20 +38,22 @@ async function syncNewMessages(db, client, state, now) {
       WHERE last_message_id IS ?5 AND sweep_high_id IS ?6 AND sweep_before_id IS ?7
     `).bind(client.channel, next.last_message_id, next.sweep_high_id, next.sweep_before_id,
       last, state.sweep_high_id, state.sweep_before_id).run();
-    if (meta.changes === 0 || finished) return;
-    state = next;
+    if (meta.changes === 0) return false;
+    if (finished) return true;
+    state = { ...state, ...next };
   }
+  return false;
 }
 
-async function reviewMessages(db, client, now) {
+async function reviewMessages(db, client, now, notify) {
   for (const hadExpenses of [true, false]) {
     const ids = await messagesToReview(db, client.channel, client.users, hadExpenses, now, reviewLimit);
     for (const id of ids) {
       const message = await client.get(id);
       if (message === null) {
-        await markMessageDeleted(db, id, now);
+        await markMessageDeleted(db, id, now, notify);
       } else if (client.canRead(message)) {
-        await saveExpenseMessages(db, [{ message, expenses: parseExpenseLines(message) }], now);
+        await saveExpenseMessages(db, [{ message, expenses: parseExpenseLines(message), notify }], now);
       } else {
         await db.prepare("UPDATE discord_messages SET checked_at = max(checked_at, ?) WHERE message_id = ?")
           .bind(now, id).run();
@@ -58,24 +62,30 @@ async function reviewMessages(db, client, now) {
   }
 }
 
-export async function syncDiscord(env, now = Date.now()) {
+export async function syncDiscord(env, now = Date.now(), { notifications = false } = {}) {
   const db = env.DB;
   if (!db) throw new Error("D1 バインディング DB が必要です。");
   const client = createDiscordClient(env);
-  const state = await db.prepare("SELECT * FROM discord_sync WHERE channel_id = ?").bind(client.channel).first()
-    ?? { last_message_id: null, sweep_high_id: null, sweep_before_id: null, retry_not_before: 0 };
-  if (state.retry_not_before > Date.now()) return;
+  let state = await db.prepare("SELECT * FROM discord_sync WHERE channel_id = ?").bind(client.channel).first()
+    ?? { last_message_id: null, sweep_high_id: null, sweep_before_id: null, retry_not_before: 0, notification_since: null };
+  if (state.retry_not_before > Math.max(Date.now(), now)) return null;
+  if (notifications && state.last_message_id === null && state.notification_since === null) {
+    state = await db.prepare(`
+      INSERT INTO discord_sync (channel_id, notification_since) VALUES (?, ?)
+      ON CONFLICT (channel_id) DO UPDATE SET notification_since = coalesce(notification_since, excluded.notification_since)
+      RETURNING *
+    `).bind(client.channel, now).first();
+  }
 
   try {
-    await syncNewMessages(db, client, state, now);
-    await reviewMessages(db, client, now);
+    const readyForReport = await syncNewMessages(db, client, state, now, notifications);
+    await reviewMessages(db, client, now, notifications && state.last_message_id !== null);
+    return { client, readyForReport };
   } catch (error) {
     if (error.status !== 429) throw error;
-    const retryAt = Date.now() + error.retryAfterMs;
-    await db.prepare(`
-      INSERT INTO discord_sync (channel_id, retry_not_before) VALUES (?, ?)
-      ON CONFLICT (channel_id) DO UPDATE SET retry_not_before = max(retry_not_before, excluded.retry_not_before)
-    `).bind(client.channel, retryAt).run();
+    const retryAt = Math.max(Date.now(), now) + error.retryAfterMs;
+    await postponeDiscord(db, client.channel, retryAt);
     console.warn(`Discord API HTTP 429。次回取得は ${new Date(retryAt).toISOString()} 以降です。`);
+    return null;
   }
 }

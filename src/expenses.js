@@ -46,7 +46,7 @@ function parseLine(line, postedDate) {
   const category = words.length > 1 ? resolveCategory(words.at(-1)) : undefined;
   if (category) words.pop();
   const item = words.join(" ");
-  return { expenseDate, item, category: category ?? defaultCategory, amount };
+  return { expenseDate, item, category: category ?? defaultCategory, categorySpecified: category !== undefined, amount };
 }
 
 export function parseExpenseLines(message) {
@@ -68,5 +68,5 @@ export function parseExpenseLines(message) {
 }
 
 export function parseExpenses(message) {
-  return parseExpenseLines(message).map(({ lineNumber, ...expense }) => expense);
+  return parseExpenseLines(message).map(({ lineNumber, categorySpecified, ...expense }) => expense);
 }
