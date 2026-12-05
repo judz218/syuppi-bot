@@ -1,7 +1,7 @@
 import { createDiscordOutput, escapeDiscordText } from "./discord-output.js";
-import { DiscordError } from "./discord.js";
+import { DiscordError, retryableDiscordStatus } from "./discord.js";
 import { compareMonthBreakdown, getMonthBreakdown, lastDayOfMonth, shiftMonth } from "./expense-reports.js";
-import { claimNotice, finishNotice, postponeDiscord, queueMonthlyReports, queueOverage } from "./notification-store.js";
+import { claimNotice, finishNotice, postponeDiscord, queueMonthlyReports, queueOverage, registrationIsCurrent } from "./notification-store.js";
 
 const yenFormat = new Intl.NumberFormat("ja-JP");
 const percentFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 1, signDisplay: "exceptZero" });
@@ -11,6 +11,7 @@ const tokyoDate = new Intl.DateTimeFormat("sv-SE", {
 const yen = amount => `${yenFormat.format(amount)}円`;
 const signedYen = amount => `${amount > 0 ? "+" : ""}${yen(amount)}`;
 const percent = change => change === null ? "比較不可" : `${percentFormat.format(change)}%`;
+const maxAttempts = 6;
 
 function registrationContent(lines, touchedMonths, totals, edited) {
   const title = edited || lines.length === 0 ? "出費を修正しました" : "出費を登録しました";
@@ -83,7 +84,7 @@ async function deliver(db, output, job, day, now) {
     const comparison = compareMonthBreakdown(totals, month, previous);
     if (comparison.previousHasData && comparison.exceedsPrevious) await queueOverage(db, job, month, now);
   }
-  if (job.kind === "overage_check") return null;
+  if (job.kind === "overage_check" || !await registrationIsCurrent(db, job)) return null;
   return output.reply(job.message_id, registrationContent(lines, touchedMonths, totals, edited), job.notice_key);
 }
 
@@ -97,6 +98,10 @@ export async function sendExpenseNotifications(env, client, now, readyForReport)
   for (let index = 0; index < 2; index++) {
     const job = await claimNotice(db, client.channel, client.users, Math.max(Date.now(), now));
     if (!job) return index === 0;
+    if (job.attempts > maxAttempts) {
+      await finishNotice(db, job, { state: "failed", now, error: "送信試行上限" });
+      continue;
+    }
     let messageId;
     try {
       messageId = await deliver(db, output, job, day, now);
@@ -105,7 +110,7 @@ export async function sendExpenseNotifications(env, client, now, readyForReport)
       const status = discordError ? error.status : undefined;
       const rateLimited = status === 429;
       const permissions = status === 401 || status === 403;
-      const retry = !status || status >= 500 || status === 408 || rateLimited || permissions;
+      const retry = job.attempts < maxAttempts && (retryableDiscordStatus(status) || permissions);
       const delay = rateLimited ? error.retryAfterMs : permissions ? 3_600_000 : Math.min(3_600_000, 30_000 * 2 ** job.attempts);
       const retryAt = Math.max(Date.now(), now) + delay;
       if (rateLimited) await postponeDiscord(db, client.channel, retryAt);

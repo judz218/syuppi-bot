@@ -11,6 +11,10 @@ export class DiscordError extends Error {
   }
 }
 
+export function retryableDiscordStatus(status) {
+  return !status || status === 408 || status === 429 || status >= 500;
+}
+
 export function snowflakeAt(time) {
   return ((BigInt(Math.max(0, time - discordEpoch))) << 22n).toString();
 }
@@ -42,7 +46,8 @@ export async function requestDiscord(token, url, { method = "GET", body, allowMi
   if (allowMissing && response.status === 404 && data?.code === 10008) return null;
   if (response.status === 429) {
     const seconds = Math.max(Number(data?.retry_after) || 0, Number(response.headers.get("Retry-After")) || 0);
-    const retryAfterMs = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds * 1000) : 300_000;
+    const delay = Math.ceil(seconds * 1000);
+    const retryAfterMs = Number.isSafeInteger(delay) && delay > 0 && Date.now() + delay < 8.64e15 ? delay : 300_000;
     throw new DiscordError(429, retryAfterMs);
   }
   if (!response.ok) throw new DiscordError(response.status);

@@ -19,12 +19,12 @@ export function registrationNotice(db, message, revision, lines, now) {
     SELECT 'registration:' || message_id || ':' || ?2, channel_id, user_id, 'registration', message_id,
       json_object('lines', json(?3), 'previousMonths', json((${affectedMonths})), 'edited', ?4), ?5
     FROM discord_messages
-    WHERE message_id = ?1 AND revision = ?2 AND deleted_at IS NULL AND (
+    WHERE message_id = ?1 AND revision = ?2 AND channel_id = ?6 AND user_id = ?7 AND deleted_at IS NULL AND (
       EXISTS (SELECT * FROM incoming EXCEPT SELECT * FROM previous)
       OR EXISTS (SELECT * FROM previous EXCEPT SELECT * FROM incoming)
     )
     ON CONFLICT (notice_key) DO NOTHING
-  `).bind(message.id, revision, lines, Number(message.edited_timestamp != null), now);
+  `).bind(message.id, revision, lines, Number(message.edited_timestamp != null), now, message.channel_id, message.author.id);
 }
 
 export function deletionCheck(db, messageId, now) {
@@ -49,11 +49,26 @@ export async function queueMonthlyReports(db, channel, users, month, now) {
 
 export async function queueOverage(db, job, month, now) {
   await db.prepare(`
-    INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, month, available_at)
-    VALUES ('overage:' || ?1 || ':' || ?2 || ':' || ?3, ?1, ?2, 'overage', ?3, ?4)
-    ON CONFLICT (notice_key) DO UPDATE SET state = 'pending', available_at = excluded.available_at
-    WHERE state = 'skipped'
-  `).bind(job.channel_id, job.user_id, month, now).run();
+    INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, month, available_at, payload)
+    VALUES ('overage:' || ?1 || ':' || ?2 || ':' || ?3, ?1, ?2, 'overage', ?3, ?4, ?5)
+    ON CONFLICT (notice_key) DO UPDATE SET
+      state = CASE WHEN state = 'skipped' THEN 'pending' ELSE state END,
+      available_at = CASE WHEN state = 'skipped' THEN excluded.available_at ELSE available_at END,
+      attempts = CASE WHEN state = 'skipped' THEN 0 ELSE attempts END,
+      payload = excluded.payload
+    WHERE state IN ('skipped', 'sending')
+  `).bind(job.channel_id, job.user_id, month, now, JSON.stringify(crypto.randomUUID())).run();
+}
+
+export async function registrationIsCurrent(db, job) {
+  const row = await db.prepare(`
+    SELECT deleted_at IS NULL AND NOT EXISTS (
+      SELECT 1 FROM discord_notifications
+      WHERE kind = 'registration' AND message_id = ?1 AND notice_key > ?2
+    ) AS current
+    FROM discord_messages WHERE message_id = ?1
+  `).bind(job.message_id, job.notice_key).first();
+  return row?.current === 1;
 }
 
 export async function claimNotice(db, channel, users, now) {
@@ -73,12 +88,16 @@ export async function claimNotice(db, channel, users, now) {
 }
 
 export function finishNotice(db, job, { state, now, error = null, messageId = null, retryAt = now }) {
+  // An expense change may queue a fresh overage check while this lease is active.
   return db.prepare(`
     UPDATE discord_notifications
-    SET state = ?3, claim_token = NULL, available_at = ?4, last_error = ?5,
+    SET state = CASE WHEN kind = 'overage' AND ?3 = 'skipped' AND payload <> ?8 THEN 'pending' ELSE ?3 END,
+      attempts = CASE WHEN kind = 'overage' AND ?3 = 'skipped' THEN 0 ELSE attempts END,
+      claim_token = NULL, available_at = ?4, last_error = ?5,
       discord_message_id = ?6, sent_at = ?7
     WHERE notice_key = ?1 AND claim_token = ?2
-  `).bind(job.notice_key, job.claim_token, state, retryAt, error, messageId, state === "sent" ? now : null).run();
+  `).bind(job.notice_key, job.claim_token, state, retryAt, error, messageId,
+    state === "sent" ? now : null, job.payload).run();
 }
 
 export function postponeDiscord(db, channel, retryAt) {

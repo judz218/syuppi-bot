@@ -18,11 +18,12 @@ const trackMessage = `
 `;
 
 const revisionIsCurrent = `
-  EXISTS (SELECT 1 FROM discord_messages WHERE message_id = ?1 AND revision = ?2 AND deleted_at IS NULL)
+  EXISTS (SELECT 1 FROM discord_messages
+    WHERE message_id = ?1 AND revision = ?2 AND channel_id = ?4 AND user_id = ?5 AND deleted_at IS NULL)
 `;
 
 const removeObsoleteLines = `
-  UPDATE expenses SET deleted_at = ?4
+  UPDATE expenses SET deleted_at = ?6
   WHERE message_id = ?1 AND deleted_at IS NULL AND ${revisionIsCurrent}
     AND line_number NOT IN (SELECT json_extract(value, '$.lineNumber') FROM json_each(?3))
 `;
@@ -44,12 +45,14 @@ const upsertLines = `
     OR expenses.category <> excluded.category OR expenses.amount <> excluded.amount
 `;
 
-function messageRevision(message) {
+export function messageRevision(message) {
+  // An empty body can also mean Discord withheld message content.
+  if (!message.content && !message.attachments?.length && !message.embeds?.length) return null;
   // Discord can supply fractions finer than JavaScript's Date precision.
   const timestamp = message.edited_timestamp ?? message.timestamp;
   const second = new Date(timestamp).toISOString().slice(0, 19);
   const fraction = timestamp.match(/\.(\d+)/)?.[1] ?? "";
-  return `${second}.${fraction.padEnd(9, "0")}Z`;
+  return `${second}.${fraction.padEnd(9, "0").slice(0, 9)}Z`;
 }
 
 export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
@@ -57,9 +60,7 @@ export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
   const upserts = [];
   const reviewedAt = new Date(checkedAt).toISOString();
   for (const { message, expenses, notify } of entries) {
-    // An empty body can also mean Discord withheld message content.
-    const readable = message.content || message.attachments?.length || message.embeds?.length;
-    const revision = readable ? messageRevision(message) : null;
+    const revision = messageRevision(message);
     statements.push(db.prepare(trackMessage).bind(message.id, message.channel_id, message.author.id,
       Date.parse(message.timestamp), revision, Number(expenses.length > 0), checkedAt, checkedAt - recentMessageMs));
     if (revision === null) continue;
@@ -67,7 +68,8 @@ export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
     const lines = JSON.stringify(expenses.map(({ lineNumber, expenseDate, item, category, categorySpecified, amount }) =>
       ({ lineNumber, expenseDate, item, category, categorySpecified, amount })));
     if (notify) statements.push(registrationNotice(db, message, revision, lines, checkedAt));
-    statements.push(db.prepare(removeObsoleteLines).bind(message.id, revision, lines, reviewedAt));
+    statements.push(db.prepare(removeObsoleteLines).bind(message.id, revision, lines,
+      message.channel_id, message.author.id, reviewedAt));
     if (expenses.length > 0) {
       upserts.push(statements.length);
       statements.push(db.prepare(upsertLines).bind(message.id, revision, lines,
@@ -86,18 +88,26 @@ export async function markMessageDeleted(db, id, checkedAt, notify = false) {
     db.prepare("UPDATE discord_messages SET deleted_at = ? WHERE message_id = ? AND deleted_at IS NULL")
       .bind(deletedAt, id),
     db.prepare("UPDATE expenses SET deleted_at = ? WHERE message_id = ? AND deleted_at IS NULL")
-      .bind(deletedAt, id)
+      .bind(deletedAt, id),
+    db.prepare(`
+      UPDATE expense_questions SET state = 'failed', question = NULL, claim_token = NULL, delivery_issue = 'source_deleted'
+      WHERE message_id = ? AND state IN ('queued', 'interpreting', 'ready', 'sending')
+    `).bind(id)
   ]);
 }
 
 export async function messagesToReview(db, channel, users, hadExpenses, now, limit) {
+  // Select 7-day rows through the date index before sorting recent chat by last check.
+  // Sorting all chat by last check would repeatedly scan expired rows.
+  const source = hadExpenses ? "discord_messages WHERE had_expenses = 1"
+    : "discord_messages INDEXED BY discord_messages_recent_review WHERE had_expenses = 0 AND posted_at >= ?5";
+  const args = [channel, now - 15 * 60 * 1000, JSON.stringify(users), limit];
+  if (!hadExpenses) args.push(now - recentMessageMs);
   const { results } = await db.prepare(`
-    SELECT message_id FROM discord_messages
-    WHERE channel_id = ? AND had_expenses = ? AND deleted_at IS NULL
-      AND checked_at <= ? AND posted_at >= ?
-      AND user_id IN (SELECT value FROM json_each(?))
-    ORDER BY checked_at, message_id LIMIT ?
-  `).bind(channel, Number(hadExpenses), now - 15 * 60 * 1000,
-    hadExpenses ? -8640000000000000 : now - recentMessageMs, JSON.stringify(users), limit).all();
-  return results.map(row => row.message_id);
+    SELECT message_id, user_id, revision FROM ${source}
+      AND channel_id = ?1 AND deleted_at IS NULL AND checked_at <= ?2
+      AND user_id IN (SELECT value FROM json_each(?3))
+    ORDER BY checked_at, message_id LIMIT ?4
+  `).bind(...args).all();
+  return results;
 }

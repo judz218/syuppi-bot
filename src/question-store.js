@@ -4,7 +4,11 @@ export async function enqueueQuestions(db, questions, now) {
     INSERT INTO expense_questions (message_id, channel_id, user_id, posted_at, question, available_at)
     SELECT json_extract(value, '$.id'), json_extract(value, '$.channel'),
       json_extract(value, '$.user'), json_extract(value, '$.time'), json_extract(value, '$.question'), ?2
-    FROM json_each(?1) WHERE true
+    FROM json_each(?1) AS entry
+    WHERE NOT EXISTS (
+      SELECT 1 FROM discord_messages
+      WHERE message_id = json_extract(entry.value, '$.id') AND deleted_at IS NOT NULL
+    )
     ON CONFLICT (message_id) DO NOTHING
   `).bind(JSON.stringify(questions), now).run();
 }

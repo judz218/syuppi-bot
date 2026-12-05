@@ -1,4 +1,4 @@
-import { createDiscordClient } from "./discord.js";
+import { createDiscordClient, DiscordError } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
 import { syncDiscord } from "./discord-sync.js";
 import { sendExpenseNotifications } from "./expense-notifications.js";
@@ -17,16 +17,23 @@ export async function processDiscord(env) {
 
 export default {
   async scheduled(controller, env) {
+    if (env.SYNC_ENABLED === "false") return;
     const now = controller?.scheduledTime ?? Date.now();
-    const synced = await syncDiscord(env, now, { notifications: true });
-    if (!synced) return;
-    const idle = await sendExpenseNotifications(env, synced.client, now, synced.readyForReport);
-    if (synced.readyForReport && idle) {
-      try {
-        await processExpenseQuestion(env, synced.client, now);
-      } catch {
-        console.warn("質問処理を完了できませんでした。次回以降の定期処理で再開します。");
+    try {
+      const synced = await syncDiscord(env, now, { notifications: true });
+      if (!synced) return;
+      const idle = await sendExpenseNotifications(env, synced.client, now, synced.readyForReport);
+      if (synced.readyForReport && idle) {
+        try {
+          await processExpenseQuestion(env, synced.client, now);
+        } catch {
+          console.warn("質問処理を完了できませんでした。次回以降の定期処理で再開します。");
+        }
       }
+    } catch (error) {
+      if (error instanceof DiscordError) throw error;
+      // D1 and platform errors can include private input. Report no cause or payload.
+      throw new Error("定期処理に失敗しました。バインディング、マイグレーション、D1 の使用量を確認してください。");
     }
   }
 };

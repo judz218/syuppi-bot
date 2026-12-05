@@ -1,79 +1,81 @@
-import { createDiscordClient, isNewer, pageSize } from "./discord.js";
+import { createDiscordClient, isNewer } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
-import { markMessageDeleted, messagesToReview, saveExpenseMessages } from "./expense-store.js";
+import { markMessageDeleted, messageRevision, messagesToReview, saveExpenseMessages } from "./expense-store.js";
 import { postponeDiscord } from "./notification-store.js";
 import { questionText } from "./question-intent.js";
 import { enqueueQuestions } from "./question-store.js";
 
-const maxPages = 3;
-const reviewLimit = 5;
+export const syncPageSize = 25;
+export const reviewLimit = 2;
 
-async function syncNewMessages(db, client, state, now, notifications, botToken) {
-  for (let page = 0; page < maxPages; page++) {
-    const messages = await client.list({ before: state.sweep_before_id });
-    const last = state.last_message_id;
-    if (state.sweep_high_id === null && last !== null && messages.length > 0 && !isNewer(messages[0].id, last)) return true;
-    const high = state.sweep_high_id ?? messages[0]?.id;
-    if (!high) return true;
+async function syncNewMessages(db, client, state, now, notifications, botToken, limit) {
+  const messages = await client.list({ before: state.sweep_before_id, limit });
+  const last = state.last_message_id;
+  if (state.sweep_high_id === null && last !== null && messages.length > 0 && !isNewer(messages[0].id, last)) return true;
+  const high = state.sweep_high_id ?? messages[0]?.id;
+  if (!high) return true;
 
-    const oldest = messages.at(-1)?.id;
-    // Missing READ_MESSAGE_HISTORY can produce an empty list rather than a 403.
-    // Do not finish an in-progress sweep on an empty page without proof of visibility.
-    if (!oldest && (await client.list({ limit: 1 })).length === 0) return false;
-    const finished = messages.length < pageSize || (last !== null && !isNewer(oldest, last));
-    const entries = messages.filter(message => (last === null || isNewer(message.id, last)) && client.canRead(message))
-      .map(message => ({ message, expenses: parseExpenseLines(message),
-        notify: notifications && (last !== null || Date.parse(message.timestamp) > state.notification_since) }));
+  const oldest = messages.at(-1)?.id;
+  // Missing READ_MESSAGE_HISTORY can produce an empty list rather than a 403.
+  // Do not finish an in-progress sweep on an empty page without proof of visibility.
+  if (!oldest && (await client.list({ limit: 1 })).length === 0) return false;
+  const finished = messages.length < limit || (last !== null && !isNewer(oldest, last));
+  const entries = messages.filter(message => (last === null || isNewer(message.id, last)) && client.canRead(message))
+    .map(message => ({ message, expenses: parseExpenseLines(message),
+      notify: notifications && (last !== null || Date.parse(message.timestamp) > state.notification_since) }));
 
-    await saveExpenseMessages(db, entries, now);
-    const questions = [];
-    for (const { message, notify } of entries) {
-      if (!notify) continue;
-      const question = questionText(message.content, botToken);
-      if (question !== undefined) questions.push({ id: message.id, channel: client.channel,
-        user: message.author.id, time: Date.parse(message.timestamp), question });
-    }
-    try {
-      await enqueueQuestions(db, questions, now);
-    } catch {
-      // Revisit this page next run. Already committed expenses and notifications can proceed.
-      console.warn("質問を保存できませんでした。次回の定期処理で同じページを再取得します。");
-      return false;
-    }
-    const next = {
-      last_message_id: finished ? high : last,
-      sweep_high_id: finished ? null : high,
-      sweep_before_id: finished ? null : oldest
-    };
-    // Compare against the state observed before the fetch, so an overlapping run cannot rewind it.
-    const { meta } = await db.prepare(`
-      INSERT INTO discord_sync (channel_id, last_message_id, sweep_high_id, sweep_before_id)
-      VALUES (?1, ?2, ?3, ?4)
-      ON CONFLICT (channel_id) DO UPDATE SET
-        last_message_id = ?2, sweep_high_id = ?3, sweep_before_id = ?4
-      WHERE last_message_id IS ?5 AND sweep_high_id IS ?6 AND sweep_before_id IS ?7
-    `).bind(client.channel, next.last_message_id, next.sweep_high_id, next.sweep_before_id,
-      last, state.sweep_high_id, state.sweep_before_id).run();
-    if (meta.changes === 0) return false;
-    if (finished) return true;
-    state = { ...state, ...next };
+  await saveExpenseMessages(db, entries, now);
+  const questions = [];
+  for (const { message, notify } of entries) {
+    if (!notify) continue;
+    const question = questionText(message.content, botToken);
+    if (question !== undefined) questions.push({ id: message.id, channel: client.channel,
+      user: message.author.id, time: Date.parse(message.timestamp), question });
   }
-  return false;
+  try {
+    await enqueueQuestions(db, questions, now);
+  } catch {
+    // Revisit this page next run. Already committed expenses and notifications can proceed.
+    console.warn("質問を保存できませんでした。次回の定期処理で同じページを再取得します。");
+    return false;
+  }
+  const next = {
+    last_message_id: finished ? high : last,
+    sweep_high_id: finished ? null : high,
+    sweep_before_id: finished ? null : oldest
+  };
+  // Compare against the state observed before the fetch, so an overlapping run cannot rewind it.
+  const { meta } = await db.prepare(`
+    INSERT INTO discord_sync (channel_id, last_message_id, sweep_high_id, sweep_before_id)
+    VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT (channel_id) DO UPDATE SET
+      last_message_id = ?2, sweep_high_id = ?3, sweep_before_id = ?4
+    WHERE last_message_id IS ?5 AND sweep_high_id IS ?6 AND sweep_before_id IS ?7
+  `).bind(client.channel, next.last_message_id, next.sweep_high_id, next.sweep_before_id,
+    last, state.sweep_high_id, state.sweep_before_id).run();
+  return meta.changes > 0 && finished;
 }
 
 async function reviewMessages(db, client, now, notify) {
   for (const hadExpenses of [true, false]) {
-    const ids = await messagesToReview(db, client.channel, client.users, hadExpenses, now, reviewLimit);
-    for (const id of ids) {
+    const pending = await messagesToReview(db, client.channel, client.users, hadExpenses, now, reviewLimit);
+    const unchanged = [];
+    for (const { message_id: id, revision, user_id: userId } of pending) {
       const message = await client.get(id);
       if (message === null) {
         await markMessageDeleted(db, id, now, notify);
-      } else if (client.canRead(message)) {
+      } else if (client.canRead(message) && message.author.id === userId
+        && revision !== messageRevision(message)) {
         await saveExpenseMessages(db, [{ message, expenses: parseExpenseLines(message), notify }], now);
       } else {
-        await db.prepare("UPDATE discord_messages SET checked_at = max(checked_at, ?) WHERE message_id = ?")
-          .bind(now, id).run();
+        unchanged.push(id);
       }
+    }
+    if (unchanged.length > 0) {
+      await db.prepare(`
+        UPDATE discord_messages SET checked_at = ?1
+        WHERE message_id IN (SELECT value FROM json_each(?2)) AND checked_at < ?1 AND deleted_at IS NULL
+      `).bind(now, JSON.stringify(unchanged)).run();
     }
   }
 }
@@ -94,7 +96,9 @@ export async function syncDiscord(env, now = Date.now(), { notifications = false
   }
 
   try {
-    const readyForReport = await syncNewMessages(db, client, state, now, notifications, env.DISCORD_BOT_TOKEN?.trim());
+    const configured = Number(env.SYNC_PAGE_SIZE);
+    const limit = Number.isInteger(configured) && configured >= 1 && configured <= syncPageSize ? configured : syncPageSize;
+    const readyForReport = await syncNewMessages(db, client, state, now, notifications, env.DISCORD_BOT_TOKEN?.trim(), limit);
     await reviewMessages(db, client, now, notifications && state.last_message_id !== null);
     return { client, readyForReport };
   } catch (error) {

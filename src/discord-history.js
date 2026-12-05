@@ -1,4 +1,4 @@
-import { createDiscordClient, DiscordError, snowflakeAt } from "./discord.js";
+import { createDiscordClient, DiscordError, retryableDiscordStatus, snowflakeAt } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
 import { saveExpenseMessages } from "./expense-store.js";
 
@@ -25,7 +25,7 @@ async function readHistoryPage(client, before) {
     try {
       return await client.list({ before });
     } catch (error) {
-      const retryable = error instanceof DiscordError && (!error.status || error.status === 429 || error.status >= 500);
+      const retryable = error instanceof DiscordError && retryableDiscordStatus(error.status);
       const delay = error.retryAfterMs ?? 500 * 2 ** retry;
       if (!retryable || retry >= 2 || delay > 30_000) throw error;
       await new Promise(resolve => setTimeout(resolve, delay));
@@ -33,16 +33,29 @@ async function readHistoryPage(client, before) {
   }
 }
 
-export async function importDiscordHistory(env, { from, to, dryRun = false } = {}) {
+export async function importDiscordHistory(env, { from, to, dryRun = false, seedCursor = false } = {}) {
   const { fromTime, toTime } = historyPeriod(from, to);
   const client = createDiscordClient(env);
   if (!dryRun && !env.DB) throw new Error("D1 バインディング DB が必要です。");
+  if (seedCursor) {
+    if (from !== undefined || to !== undefined || dryRun) throw new Error("初期取得位置を保存する場合は、全履歴の通常取り込みが必要です。");
+    if (await env.DB.prepare("SELECT 1 FROM discord_sync WHERE channel_id = ?").bind(client.channel).first()) {
+      throw new Error("初期取得位置の保存には定期処理前の D1 が必要です。");
+    }
+  }
 
   const counts = { pages: 0, messages: 0, expenseLines: 0, writtenLines: 0 };
+  let high;
   let before = Number.isFinite(toTime) ? snowflakeAt(toTime) : null;
   while (before !== "0") {
     const messages = await readHistoryPage(client, before);
-    if (messages.length === 0) break;
+    if (messages.length === 0) {
+      if (seedCursor && high && (await client.list({ limit: 1 })).length === 0) {
+        throw new Error("履歴閲覧を確認できませんでした。初期取得位置を保存していません。");
+      }
+      break;
+    }
+    high ??= messages[0].id;
     counts.pages++;
     const entries = messages.filter(message => {
       const time = Date.parse(message.timestamp);
@@ -54,6 +67,17 @@ export async function importDiscordHistory(env, { from, to, dryRun = false } = {
     const oldest = messages.at(-1);
     if (Date.parse(oldest.timestamp) < fromTime) break;
     before = oldest.id;
+  }
+  if (seedCursor) {
+    counts.cursorSeeded = false;
+    if (high) {
+      const { meta } = await env.DB.prepare(`
+        INSERT INTO discord_sync (channel_id, last_message_id) VALUES (?, ?)
+        ON CONFLICT (channel_id) DO NOTHING
+      `).bind(client.channel, high).run();
+      if (meta.changes === 0) throw new Error("別の処理が取得位置を作成しました。");
+      counts.cursorSeeded = true;
+    }
   }
   return counts;
 }

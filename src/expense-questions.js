@@ -1,4 +1,4 @@
-import { DiscordError } from "./discord.js";
+import { DiscordError, retryableDiscordStatus } from "./discord.js";
 import { createDiscordOutput } from "./discord-output.js";
 import { answerExpenseQuestion } from "./expense-question-answer.js";
 import { postponeDiscord } from "./notification-store.js";
@@ -63,7 +63,7 @@ export async function processExpenseQuestion(env, client, now) {
     messageId = await createDiscordOutput(env).reply(job.message_id, { content: job.answer }, `question:${job.message_id}`);
   } catch (error) {
     const status = error instanceof DiscordError ? error.status : undefined;
-    const temporary = !status || status === 408 || status === 429 || status >= 500;
+    const temporary = retryableDiscordStatus(status);
     const retryAt = clock() + (status === 429 ? error.retryAfterMs : 60_000 * job.reply_attempts);
     if (status === 429) await postponeDiscord(db, client.channel, retryAt);
     await finishQuestion(db, job, { state: temporary && job.reply_attempts < maxReplyAttempts ? "ready" : "failed",
