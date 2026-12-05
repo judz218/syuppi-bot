@@ -2,6 +2,13 @@ name = "syuppi-bot"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
 
+[ai]
+binding = "AI"
+
+[vars]
+AI_MODEL = "@cf/google/gemma-4-26b-a4b-it"
+AI_DAILY_LIMIT = "20"
+
 [triggers]
 crons = ["*/5 * * * *"]
 

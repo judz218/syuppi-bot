@@ -1,5 +1,9 @@
 import { discordApi, DiscordError, requestDiscord, validId } from "./discord.js";
 
+export function escapeDiscordText(value) {
+  return value.replace(/[\\`*_~|>\[\]()]/g, "\\$&");
+}
+
 export function createDiscordOutput(env) {
   const token = env.DISCORD_BOT_TOKEN?.trim();
   const channel = env.DISCORD_CHANNEL_ID?.trim();

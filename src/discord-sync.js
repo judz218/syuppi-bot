@@ -2,11 +2,13 @@ import { createDiscordClient, isNewer, pageSize } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
 import { markMessageDeleted, messagesToReview, saveExpenseMessages } from "./expense-store.js";
 import { postponeDiscord } from "./notification-store.js";
+import { questionText } from "./question-intent.js";
+import { enqueueQuestions } from "./question-store.js";
 
 const maxPages = 3;
 const reviewLimit = 5;
 
-async function syncNewMessages(db, client, state, now, notifications) {
+async function syncNewMessages(db, client, state, now, notifications, botToken) {
   for (let page = 0; page < maxPages; page++) {
     const messages = await client.list({ before: state.sweep_before_id });
     const last = state.last_message_id;
@@ -24,6 +26,20 @@ async function syncNewMessages(db, client, state, now, notifications) {
         notify: notifications && (last !== null || Date.parse(message.timestamp) > state.notification_since) }));
 
     await saveExpenseMessages(db, entries, now);
+    const questions = [];
+    for (const { message, notify } of entries) {
+      if (!notify) continue;
+      const question = questionText(message.content, botToken);
+      if (question !== undefined) questions.push({ id: message.id, channel: client.channel,
+        user: message.author.id, time: Date.parse(message.timestamp), question });
+    }
+    try {
+      await enqueueQuestions(db, questions, now);
+    } catch {
+      // Revisit this page next run. Already committed expenses and notifications can proceed.
+      console.warn("質問を保存できませんでした。次回の定期処理で同じページを再取得します。");
+      return false;
+    }
     const next = {
       last_message_id: finished ? high : last,
       sweep_high_id: finished ? null : high,
@@ -78,7 +94,7 @@ export async function syncDiscord(env, now = Date.now(), { notifications = false
   }
 
   try {
-    const readyForReport = await syncNewMessages(db, client, state, now, notifications);
+    const readyForReport = await syncNewMessages(db, client, state, now, notifications, env.DISCORD_BOT_TOKEN?.trim());
     await reviewMessages(db, client, now, notifications && state.last_message_id !== null);
     return { client, readyForReport };
   } catch (error) {

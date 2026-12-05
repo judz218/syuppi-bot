@@ -1,6 +1,6 @@
 import { resolveCategory } from "./categories.js";
 
-function requireDay(day) {
+export function requireDay(day) {
   if (typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
     const date = new Date(`${day}T00:00:00Z`);
     if (Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day) return date;
@@ -8,7 +8,7 @@ function requireDay(day) {
   throw new RangeError("出費日の指定は実在する日付（YYYY-MM-DD）にしてください。");
 }
 
-async function readTotals(db, { from, to, item, category, userId, channelId, months }) {
+function expenseFilter({ from, to, item, category, userId, channelId, months, minAmount, maxAmount }) {
   const conditions = ["deleted_at IS NULL"];
   const values = [];
   if (from !== undefined) {
@@ -44,12 +44,24 @@ async function readTotals(db, { from, to, item, category, userId, channelId, mon
     conditions.push("substr(expense_date, 1, 7) IN (SELECT value FROM json_each(?))");
     values.push(JSON.stringify(months));
   }
+  if (minAmount !== undefined) {
+    conditions.push("amount >= ?");
+    values.push(minAmount);
+  }
+  if (maxAmount !== undefined) {
+    conditions.push("amount <= ?");
+    values.push(maxAmount);
+  }
+  return { where: conditions.join(" AND "), values };
+}
 
+async function readTotals(db, filters) {
+  const { where, values } = expenseFilter(filters);
   const { results } = await db.prepare(`
     SELECT substr(expense_date, 1, 7) AS month, category, user_id AS userId,
       sum(amount) AS total
     FROM expenses
-    WHERE ${conditions.join(" AND ")}
+    WHERE ${where}
     GROUP BY month, category, user_id
     ORDER BY month, category, user_id
   `).bind(...values).all();
@@ -82,7 +94,7 @@ export async function getExpenseSummary(db, filters = {}) {
   };
 }
 
-function compareTotals(currentTotal, previousTotal) {
+export function compareTotals(currentTotal, previousTotal) {
   const difference = currentTotal - previousTotal;
   return {
     currentTotal,
@@ -90,6 +102,23 @@ function compareTotals(currentTotal, previousTotal) {
     difference,
     changePercent: previousTotal === 0 ? null : (difference / previousTotal) * 100
   };
+}
+
+export function remainingToExceed(currentTotal, previousTotal) {
+  return currentTotal > previousTotal ? 0n : BigInt(previousTotal) - BigInt(currentTotal) + 1n;
+}
+
+export async function rankExpenseItems(db, filters, { order, limit }) {
+  const { where, values } = expenseFilter(filters);
+  const direction = order === "asc" ? "ASC" : "DESC";
+  const { results } = await db.prepare(`
+    SELECT item, sum(amount) AS total FROM expenses
+    WHERE ${where}
+    GROUP BY item
+    ORDER BY total ${direction}, item
+    LIMIT ?
+  `).bind(...values, limit).all();
+  return results.map(row => ({ item: row.item, total: addYen(0, row.total) }));
 }
 
 export function shiftMonth(month, offset) {

@@ -1,4 +1,4 @@
-import { createDiscordOutput } from "./discord-output.js";
+import { createDiscordOutput, escapeDiscordText } from "./discord-output.js";
 import { DiscordError } from "./discord.js";
 import { compareMonthBreakdown, getMonthBreakdown, lastDayOfMonth, shiftMonth } from "./expense-reports.js";
 import { claimNotice, finishNotice, postponeDiscord, queueMonthlyReports, queueOverage } from "./notification-store.js";
@@ -12,10 +12,6 @@ const yen = amount => `${yenFormat.format(amount)}円`;
 const signedYen = amount => `${amount > 0 ? "+" : ""}${yen(amount)}`;
 const percent = change => change === null ? "比較不可" : `${percentFormat.format(change)}%`;
 
-function markdownItem(item) {
-  return item.replace(/[\\`*_~|>\[\]()]/g, "\\$&");
-}
-
 function registrationContent(lines, touchedMonths, totals, edited) {
   const title = edited || lines.length === 0 ? "出費を修正しました" : "出費を登録しました";
   const items = lines.map(line => {
@@ -23,7 +19,7 @@ function registrationContent(lines, touchedMonths, totals, edited) {
     const categoryTotal = line.categorySpecified
       ? `（${month}の${line.category}累計 ${yen(totals.get(month)?.categories.get(line.category) ?? 0)}）`
       : "";
-    return `・${line.expenseDate}｜${markdownItem(line.item)}｜${line.category}｜${yen(line.amount)}${categoryTotal}`;
+    return `・${line.expenseDate}｜${escapeDiscordText(line.item)}｜${line.category}｜${yen(line.amount)}${categoryTotal}`;
   });
   const monthlyTotals = touchedMonths.map(month => `${month}の累計 ${yen(totals.get(month)?.total ?? 0)}`);
   const content = [title, ...(items.length ? items : ["この投稿の出費は取り消されました。"]), "", ...monthlyTotals].join("\n");
@@ -100,7 +96,7 @@ export async function sendExpenseNotifications(env, client, now, readyForReport)
   // Bound both fetches and D1 calls across notification and synchronization work.
   for (let index = 0; index < 2; index++) {
     const job = await claimNotice(db, client.channel, client.users, Math.max(Date.now(), now));
-    if (!job) return;
+    if (!job) return index === 0;
     let messageId;
     try {
       messageId = await deliver(db, output, job, day, now);
@@ -115,9 +111,10 @@ export async function sendExpenseNotifications(env, client, now, readyForReport)
       if (rateLimited) await postponeDiscord(db, client.channel, retryAt);
       await finishNotice(db, job, { state: retry ? "retry" : "failed", now, retryAt,
         error: discordError ? error.message : "通知の集計またはキュー処理に失敗しました。" });
-      if (rateLimited || permissions) return;
+      if (rateLimited || permissions) return false;
       continue;
     }
     await finishNotice(db, job, { state: messageId ? "sent" : "skipped", now: Math.max(Date.now(), now), messageId });
   }
+  return false;
 }
