@@ -15,9 +15,9 @@ Copy-Item .dev.vars.example .dev.vars
 notepad .dev.vars
 ```
 
-`.dev.vars` に `DISCORD_BOT_TOKEN`、`DISCORD_CHANNEL_ID`、`DISCORD_ALLOWED_USER_IDS` を入力します。ユーザーIDは半角カンマで区切ります。対象チャンネルを閲覧できるメンバーを確認してください。質問やレポートの返信もこのチャンネルに表示されます。`.dev.vars`、トークン、SQLエクスポートは Git やチャットに貼りません。
+`.dev.vars` に `DISCORD_BOT_TOKEN` と `DISCORD_CHANNEL_ID` を入力します。対象チャンネルを閲覧できるメンバーを確認してください。質問やレポートの返信もこのチャンネルに表示されます。`.dev.vars`、トークン、SQLエクスポートは Git やチャットに貼りません。
 
-Discord Developer Portal の Bot 設定で Message Content Intent を有効にし、対象チャンネルで「チャンネルを見る」「メッセージ履歴を読む」「メッセージを送信」「埋め込みリンク」「ファイルを添付」を許可します。許可ユーザーが既存チャンネルへ確認用の出費を1件投稿し、次の読み取り専用コマンドで対象投稿、本文、出費が数えられることを確認します。
+Discord Developer Portal の Bot 設定で Message Content Intent を有効にし、対象チャンネルで「チャンネルを見る」「メッセージ履歴を読む」「メッセージを送信」「埋め込みリンク」「ファイルを添付」を許可します。一般ユーザーが対象チャンネルへ確認用の出費を1件投稿し、次の読み取り専用コマンドで対象投稿、本文、出費が数えられることを確認します。
 
 ```powershell
 npm.cmd run check:discord
@@ -58,6 +58,7 @@ binding = "AI"
 [vars]
 AI_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 AI_DAILY_LIMIT = "0"
+AI_GROUP_DAILY_LIMIT = "5"
 SYNC_ENABLED = "false"
 SYNC_PAGE_SIZE = "5"
 
@@ -86,7 +87,6 @@ npm.cmd exec -- wrangler d1 migrations list syuppi-expenses-prod --remote --conf
 npm.cmd exec -- wrangler deploy --config .\wrangler.production.toml
 npm.cmd exec -- wrangler secret put DISCORD_BOT_TOKEN --config .\wrangler.production.toml
 npm.cmd exec -- wrangler secret put DISCORD_CHANNEL_ID --config .\wrangler.production.toml
-npm.cmd exec -- wrangler secret put DISCORD_ALLOWED_USER_IDS --config .\wrangler.production.toml
 npm.cmd exec -- wrangler secret list --config .\wrangler.production.toml
 ```
 
@@ -94,7 +94,7 @@ npm.cmd exec -- wrangler secret list --config .\wrangler.production.toml
 
 ## 5. 過去ログと初期取得位置を移す
 
-新規クローンのローカル D1 を使います。対象投稿や出費件数をドライランで確認し、全履歴を取り込みます。`--seed-cursor` は取得が完了した時点で、最初のページで読んだ最高のメッセージIDを保存します。この時点の履歴に対する登録通知やAI返信は発生しません。
+新規クローンのローカル D1 を使います。対象投稿や出費件数をドライランで確認し、全履歴を取り込みます。`--seed-cursor` は取得が完了した時点で、最初のページで読んだ最高のメッセージIDを保存します。この時点の履歴に対する登録通知、AI返信、アカウント操作は発生しません。
 
 ```powershell
 npm.cmd run db:migrate
@@ -120,14 +120,14 @@ npm.cmd exec -- wrangler d1 execute syuppi-expenses-prod --remote --config .\wra
 
 ## 6. 定期処理を開始して確認する
 
-`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、新しく投稿した出費だけに登録返信が来ることを確認します。初回の正常な取得後には最新の終了月のレポートが許可ユーザーごとに作成されます。過去ログの取得位置はステップ5から引き継ぎます。
+`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、新しく投稿した出費だけに登録返信が来ることを確認します。初回の正常な取得後には最新の終了月またはその比較前月に有効な出費があるグループについて、終了月のレポートが作成されます。過去ログの取得位置はステップ5から引き継ぎます。
 
 ```powershell
 npm.cmd exec -- wrangler deploy --config .\wrangler.production.toml
 npm.cmd exec -- wrangler tail --config .\wrangler.production.toml
 ```
 
-Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、過去ログへの登録返信が出ていないことを確認します。それから `AI_DAILY_LIMIT = "5"` に設定して再デプロイし、許可ユーザーが「? 今月いくら使った？」と投稿します。返信の件数と集計を確認し、使用量に余裕があれば標準値20を目安に調整できます。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、過去ログへの登録返信が出ていないことを確認します。それから `AI_DAILY_LIMIT = "5"` に設定して再デプロイし、一般ユーザーが「? 今月いくら使った？」と投稿します。グループごとの上限は `AI_GROUP_DAILY_LIMIT`（標準5回）で設定できます。返信の件数と集計を確認し、使用量に余裕があれば標準値20を目安に調整できます。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 
 Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboard の Neurons を確認します。初期の数日は登録直後と質問時の実行を見比べます。CPU 上限に近い場合は `SYNC_PAGE_SIZE` を1～25の範囲で下げ、1回のページを小さくします。AI のみ停止したい場合は `AI_DAILY_LIMIT = "0"` で再デプロイします。ローカル計測と上限は [STATUS.md](STATUS.md) に記載しています。[Workers の上限](https://developers.cloudflare.com/workers/platform/limits/) [D1 の使用量](https://developers.cloudflare.com/d1/platform/pricing/)
 
@@ -135,7 +135,8 @@ Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboar
 
 1. 全処理を止めるときは本番設定を `SYNC_ENABLED = "false"`、`crons = []` に変更して再デプロイします。Cron の反映を待ち、Dashboard でトリガー削除と新規実行の停止を確認します。進行中の実行や反映遅延があるため、DBを変更する前に停止を確認します。
 2. CPU 超過はページ件数を下げ、権限エラーは Discord の設定と秘密情報を直します。D1 と Workers AI の無料枠のリセットは UTC 0時（日本時間9時）です。失敗した通知はD1に残り、出費の登録内容を確認できます。再開前に、送信済みの通知を管理テーブルから消す操作は避けます。
-3. コードの戻し先は `npm.cmd exec -- wrangler deployments list --config .\wrangler.production.toml` で確認し、その版が現在のDB構造を使えることを確認します。停止を維持して旧コードを確認したい場合は、当該コミットの作業コピーに本番の停止設定を適用してデプロイします。Wrangler の `rollback` は以前の版を有効にする操作なので、設定やトリガーを別途確認します。
-4. データ変更を元に戻す必要があるときは、停止後に本番をエクスポートして保管します。D1 の Time Travel で復元可能時点と対象 DB を確認し、復元後に消える変更を把握したうえで復元します。版の切り戻しで D1 の中身は戻りません。DB を戻すと Discord に送信済みの通知履歴まで戻るため、再送の影響を確認してから Cron を再開します。
+3. 既存DBを更新するときは停止中に追加マイグレーションを適用し、既存の出費・通知履歴を保持します。初期移行用SQLの再投入は不要です。
+4. コードの戻し先は `npm.cmd exec -- wrangler deployments list --config .\wrangler.production.toml` で確認し、その版が現在のDB構造を使えることを確認します。停止を維持して旧コードを確認したい場合は、当該コミットの作業コピーに本番の停止設定を適用してデプロイします。Wrangler の `rollback` は以前の版を有効にする操作なので、設定やトリガーを別途確認します。
+5. データ変更を元に戻す必要があるときは、停止後に本番をエクスポートして保管します。D1 の Time Travel で復元可能時点と対象 DB を確認し、復元後に消える変更を把握したうえで復元します。版の切り戻しで D1 の中身は戻りません。DB を戻すと Discord に送信済みの通知履歴まで戻るため、再送の影響を確認してから Cron を再開します。
 
 [Worker の切り戻し](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/) [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)

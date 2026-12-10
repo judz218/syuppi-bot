@@ -2,6 +2,9 @@ import { createDiscordClient, DiscordError } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
 import { syncDiscord } from "./discord-sync.js";
 import { sendExpenseNotifications } from "./expense-notifications.js";
+import { createLinkEligibility } from "./discord-link-eligibility.js";
+import { postponeDiscord } from "./notification-store.js";
+import { processHouseholdCommands } from "./households.js";
 import { processExpenseQuestion } from "./expense-questions.js";
 
 export async function readMessages(env) {
@@ -22,6 +25,15 @@ export default {
     try {
       const synced = await syncDiscord(env, now, { notifications: true });
       if (!synced) return;
+      if (synced.readyForReport) {
+        try {
+          await processHouseholdCommands(env.DB, synced.client.channel, Math.max(Date.now(), now), createLinkEligibility(env));
+        } catch (error) {
+          if (error.status !== 429) throw error;
+          await postponeDiscord(env.DB, synced.client.channel, Math.max(Date.now(), now) + error.retryAfterMs);
+          return;
+        }
+      }
       const idle = await sendExpenseNotifications(env, synced.client, now, synced.readyForReport);
       if (synced.readyForReport && idle) {
         try {

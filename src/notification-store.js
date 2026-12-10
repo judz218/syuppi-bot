@@ -1,3 +1,5 @@
+import { groupFor } from "./households.js";
+
 const activeLines = `
   SELECT line_number, expense_date, item, category, amount
   FROM expenses WHERE message_id = ?1 AND deleted_at IS NULL
@@ -38,26 +40,78 @@ export function deletionCheck(db, messageId, now) {
   `).bind(messageId, now);
 }
 
-export async function queueMonthlyReports(db, channel, users, month, now) {
-  await db.prepare(`
+export async function queueMonthlyReports(db, channel, month, previousStart, monthEnd, now) {
+  const scanInterval = 15 * 60 * 1000;
+  // Avoid scanning two months of expense rows on every Cron tick.
+  await db.batch([db.prepare(`
+    WITH scan_window AS (
+      SELECT ?3 AS first_day WHERE NOT EXISTS (
+        SELECT 1 FROM household_report_scan WHERE channel_id = ?1 AND (month > ?2 OR (month = ?2 AND next_scan_at > ?5))
+      )
+    ), eligible AS (
+      SELECT DISTINCT user_id FROM scan_window CROSS JOIN expenses
+      WHERE channel_id = ?1 AND deleted_at IS NULL AND expense_date BETWEEN first_day AND ?4
+    ), households AS (
+      SELECT DISTINCT coalesce('g' || member.group_id, eligible.user_id) AS household,
+        coalesce((SELECT min(user_id) FROM household_members
+          WHERE channel_id = ?1 AND group_id = member.group_id), eligible.user_id) AS representative
+      FROM eligible LEFT JOIN household_members AS member ON member.channel_id = ?1 AND member.user_id = eligible.user_id
+    )
     INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, month, available_at)
-    SELECT 'monthly:' || ?1 || ':' || value || ':' || ?3, ?1, value, 'monthly', ?3, ?4
-    FROM json_each(?2) WHERE true
-    ON CONFLICT (notice_key) DO NOTHING
-  `).bind(channel, JSON.stringify(users), month, now).run();
+    SELECT 'monthly:' || ?1 || ':' || household || ':' || ?2, ?1, representative, 'monthly', ?2, ?5
+    FROM households WHERE true
+    ON CONFLICT (notice_key) DO UPDATE SET state = 'pending', available_at = excluded.available_at, attempts = 0
+    WHERE state = 'skipped' AND last_error = 'monthly_eligibility_changed' AND household_members IS NULL
+  `).bind(channel, month, previousStart, monthEnd, now),
+  db.prepare(`
+    INSERT INTO household_report_scan (channel_id, month, next_scan_at) VALUES (?1, ?2, ?3)
+    ON CONFLICT (channel_id) DO UPDATE SET month = ?2, next_scan_at = ?3
+    WHERE (month < ?2 OR (month = ?2 AND next_scan_at <= ?4))
+  `).bind(channel, month, now + scanInterval, now)]);
 }
 
 export async function queueOverage(db, job, month, now) {
   await db.prepare(`
+    WITH household AS (SELECT ${groupFor("?1", "?2")} AS group_id)
     INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, month, available_at, payload)
-    VALUES ('overage:' || ?1 || ':' || ?2 || ':' || ?3, ?1, ?2, 'overage', ?3, ?4, ?5)
+    SELECT 'overage:' || ?1 || ':' || coalesce('g' || group_id, ?2) || ':' || ?3,
+      ?1, ?2, 'overage', ?3, ?4, ?5
+    FROM household WHERE true
     ON CONFLICT (notice_key) DO UPDATE SET
       state = CASE WHEN state = 'skipped' THEN 'pending' ELSE state END,
       available_at = CASE WHEN state = 'skipped' THEN excluded.available_at ELSE available_at END,
       attempts = CASE WHEN state = 'skipped' THEN 0 ELSE attempts END,
       payload = excluded.payload
-    WHERE state IN ('skipped', 'sending')
+    WHERE state IN ('skipped', 'sending') AND household_members IS NULL
   `).bind(job.channel_id, job.user_id, month, now, JSON.stringify(crypto.randomUUID())).run();
+}
+
+export async function reserveHouseholdNotice(db, job, group, users) {
+  const result = await db.prepare(`
+    UPDATE discord_notifications SET household_members = ?3
+    WHERE notice_key = ?1 AND claim_token = ?2
+      AND (household_members IS NULL OR household_members = ?3)
+      AND (?4 IS NOT NULL OR ${groupFor("?5", "?8")} IS NULL)
+      AND (?4 IS NULL OR ?3 = (
+        SELECT json_group_array(user_id) FROM (
+          SELECT user_id FROM household_members WHERE channel_id = ?5 AND group_id = ?4 ORDER BY user_id
+        )
+      ))
+      AND NOT EXISTS (
+        SELECT 1 FROM discord_notifications AS other
+        WHERE other.channel_id = ?5 AND other.kind = ?6 AND other.kind IN ('monthly', 'overage')
+          AND other.month = ?7 AND other.notice_key <> ?1
+          AND (other.household_members IS NOT NULL OR other.state IN ('sent', 'retry', 'sending'))
+          AND (other.household_members IS NOT NULL OR other.state <> 'sending' OR other.attempts > 1)
+          AND EXISTS (
+            SELECT 1 FROM json_each(coalesce(other.household_members, json_array(other.user_id)))
+            WHERE value IN (SELECT value FROM json_each(?3))
+          )
+      )
+    RETURNING notice_key
+  `).bind(job.notice_key, job.claim_token, JSON.stringify(users), group, job.channel_id,
+    job.kind, job.month, job.user_id).first();
+  return result !== null;
 }
 
 export async function registrationIsCurrent(db, job) {
@@ -71,20 +125,19 @@ export async function registrationIsCurrent(db, job) {
   return row?.current === 1;
 }
 
-export async function claimNotice(db, channel, users, now) {
+export async function claimNotice(db, channel, now) {
   const leaseMs = 120_000;
   return db.prepare(`
-    UPDATE discord_notifications SET state = 'sending', claim_token = ?4,
-      available_at = ?1 + ?5, attempts = attempts + 1
+    UPDATE discord_notifications SET state = 'sending', claim_token = ?3,
+      available_at = ?1 + ?4, attempts = attempts + 1
     WHERE notice_key = (
       SELECT notice_key FROM discord_notifications
       WHERE channel_id = ?2 AND available_at <= ?1 AND state IN ('pending', 'retry', 'sending')
-        AND user_id IN (SELECT value FROM json_each(?3))
         AND NOT EXISTS (SELECT 1 FROM discord_sync WHERE channel_id = ?2 AND retry_not_before > ?1)
       ORDER BY available_at, notice_key LIMIT 1
     )
     RETURNING *
-  `).bind(now, channel, JSON.stringify(users), crypto.randomUUID(), leaseMs).first();
+  `).bind(now, channel, crypto.randomUUID(), leaseMs).first();
 }
 
 export function finishNotice(db, job, { state, now, error = null, messageId = null, retryAt = now }) {

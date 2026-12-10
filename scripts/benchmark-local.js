@@ -49,7 +49,7 @@ const measuredDb = {
 };
 
 const env = {
-  DB: measuredDb, DISCORD_BOT_TOKEN: "mock", DISCORD_CHANNEL_ID: channel, DISCORD_ALLOWED_USER_IDS: user,
+  DB: measuredDb, DISCORD_BOT_TOKEN: "mock", DISCORD_CHANNEL_ID: channel,
   AI: { async run() {
     usage.ai++;
     return { response: { operation: "top_item", period: "this_year", limit: 5 } };

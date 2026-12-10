@@ -51,7 +51,7 @@ function parseLine(line, postedDate) {
 
 export function parseExpenseLines(message) {
   const content = message.content?.normalize("NFKC");
-  if (!content || content.trimStart().startsWith("?")) return [];
+  if (!content || /^(?:\?|!(?:link|accept|reject|accounts|unlink|help)(?:\s|$))/u.test(content.trimStart())) return [];
   const instant = new Date(message.timestamp);
   if (!message.timestamp || !Number.isFinite(instant.getTime())) return [];
   const postedDate = tokyoDate.format(instant);

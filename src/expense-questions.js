@@ -1,5 +1,6 @@
 import { DiscordError, retryableDiscordStatus } from "./discord.js";
 import { createDiscordOutput } from "./discord-output.js";
+import { householdScope } from "./households.js";
 import { answerExpenseQuestion } from "./expense-question-answer.js";
 import { postponeDiscord } from "./notification-store.js";
 import { blockAiDay, claimQuestion, finishQuestion, reserveAiCall, saveQuestionAnswer } from "./question-store.js";
@@ -9,8 +10,8 @@ const unavailable = "質問を処理できませんでした。時間をおい�
 const quotaReached = "AI質問の利用上限に達しました。次回のリセット（日本時間9時）以降にお試しください。";
 const maxReplyAttempts = 3;
 
-function dailyLimit(configured) {
-  if (configured === undefined) return 20;
+function dailyLimit(configured, fallback) {
+  if (configured === undefined) return fallback;
   const value = Number(configured);
   return Number.isInteger(value) && value >= 0 && value <= 100 ? value : 0;
 }
@@ -23,10 +24,11 @@ function quotaError(error) {
 async function prepareAnswer(env, job, now) {
   if (job.question === null) return { answer: clarifyQuestion, issue: "input" };
   if (typeof env.AI?.run !== "function") return { answer: unavailable, issue: "unavailable" };
-  const limit = dailyLimit(env.AI_DAILY_LIMIT);
+  const limit = dailyLimit(env.AI_DAILY_LIMIT, 20);
   if (limit === 0) return { answer: unavailable, issue: "disabled" };
   const day = new Date(now).toISOString().slice(0, 10);
-  if (!await reserveAiCall(env.DB, day, limit)) {
+  const groupLimit = dailyLimit(env.AI_GROUP_DAILY_LIMIT, 5);
+  if (!await reserveAiCall(env.DB, day, limit, groupLimit, job.channel_id, job.user_id)) {
     return { answer: quotaReached, issue: "quota" };
   }
   const model = env.AI_MODEL?.trim() || defaultAiModel;
@@ -50,12 +52,19 @@ export async function processExpenseQuestion(env, client, now) {
   let job = await claimQuestion(db, client, clock(), unavailable);
   if (!job) return;
   if (job.state === "interpreting") {
+    const scope = await householdScope(db, job.channel_id, job.user_id);
+    job.household_members = JSON.stringify(scope.users);
     const result = await prepareAnswer(env, job, clock());
     job = await saveQuestionAnswer(db, job, result, clock());
     if (!job) return;
   }
   if (job.reply_attempts > maxReplyAttempts) {
     await finishQuestion(db, job, { state: "failed", issue: "reply_limit" });
+    return;
+  }
+  const scope = await householdScope(db, job.channel_id, job.user_id);
+  if (job.household_members !== JSON.stringify(scope.users) && !job.interpretation_issue) {
+    await finishQuestion(db, job, { state: "failed", issue: "household_changed" });
     return;
   }
   let messageId;

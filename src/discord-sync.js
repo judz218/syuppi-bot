@@ -3,6 +3,7 @@ import { parseExpenseLines } from "./expenses.js";
 import { markMessageDeleted, messageRevision, messagesToReview, saveExpenseMessages } from "./expense-store.js";
 import { postponeDiscord } from "./notification-store.js";
 import { questionText } from "./question-intent.js";
+import { enqueueCommands, readCommand } from "./households.js";
 import { enqueueQuestions } from "./question-store.js";
 
 export const syncPageSize = 25;
@@ -26,17 +27,21 @@ async function syncNewMessages(db, client, state, now, notifications, botToken, 
 
   await saveExpenseMessages(db, entries, now);
   const questions = [];
+  const commands = [];
   for (const { message, notify } of entries) {
     if (!notify) continue;
+    const command = message.edited_timestamp == null ? readCommand(message) : null;
+    if (command) commands.push(command);
     const question = questionText(message.content, botToken);
     if (question !== undefined) questions.push({ id: message.id, channel: client.channel,
       user: message.author.id, time: Date.parse(message.timestamp), question });
   }
   try {
+    await enqueueCommands(db, commands);
     await enqueueQuestions(db, questions, now);
   } catch {
     // Revisit this page next run. Already committed expenses and notifications can proceed.
-    console.warn("質問を保存できませんでした。次回の定期処理で同じページを再取得します。");
+    console.warn("質問またはコマンドを保存できませんでした。次回の定期処理で同じページを再取得します。");
     return false;
   }
   const next = {
@@ -58,7 +63,7 @@ async function syncNewMessages(db, client, state, now, notifications, botToken, 
 
 async function reviewMessages(db, client, now, notify) {
   for (const hadExpenses of [true, false]) {
-    const pending = await messagesToReview(db, client.channel, client.users, hadExpenses, now, reviewLimit);
+    const pending = await messagesToReview(db, client.channel, hadExpenses, now, reviewLimit);
     const unchanged = [];
     for (const { message_id: id, revision, user_id: userId } of pending) {
       const message = await client.get(id);

@@ -1,3 +1,4 @@
+import { householdScope } from "./households.js";
 import { escapeDiscordText } from "./discord-output.js";
 import { compareTotals, getExpenseSummary, lastDayOfMonth, rankExpenseItems, remainingToExceed, shiftMonth } from "./expense-reports.js";
 import { clarifyQuestion, InvalidIntent } from "./question-intent.js";
@@ -98,8 +99,10 @@ export async function answerExpenseQuestion(db, intent, job) {
   const day = tokyoDate.format(job.posted_at);
   const range = dateRange(intent.period, day);
   // Scope comes exclusively from the accepted Discord message.
+  const userIds = job.household_members ? JSON.parse(job.household_members)
+    : (await householdScope(db, job.channel_id, job.user_id)).users;
   const filters = { item: intent.item, category: intent.category, minAmount: intent.minAmount,
-    maxAmount: intent.maxAmount, userId: job.user_id, channelId: job.channel_id };
+    maxAmount: intent.maxAmount, userIds, channelId: job.channel_id };
   const heading = `${rangeLabel(range)}${filterLabel(filters)}`;
   const selection = { ...filters, ...range };
   if (intent.operation === "top_item") {

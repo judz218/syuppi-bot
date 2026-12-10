@@ -24,7 +24,7 @@ export function isNewer(id, other) {
 }
 
 export function validId(id) {
-  return typeof id === "string" && idPattern.test(id);
+  return typeof id === "string" && idPattern.test(id) && BigInt(id) <= 18_446_744_073_709_551_615n;
 }
 
 export async function requestDiscord(token, url, { method = "GET", body, allowMissing = false, emptyResponse = false } = {}) {
@@ -58,13 +58,11 @@ export async function requestDiscord(token, url, { method = "GET", body, allowMi
 export function createDiscordClient(env) {
   const token = env.DISCORD_BOT_TOKEN?.trim();
   const channel = env.DISCORD_CHANNEL_ID?.trim();
-  const users = (env.DISCORD_ALLOWED_USER_IDS ?? "").split(",").map(id => id.trim());
-  if (!token || !validId(channel) || !users.every(validId)) {
-    throw new Error(".dev.vars のトークン、チャンネルID、許可ユーザーIDを確認してください。");
+  if (!token || !validId(channel)) {
+    throw new Error(".dev.vars のトークン、チャンネルIDを確認してください。");
   }
-  const allowedUsers = new Set(users);
-  const canRead = message => message.channel_id === channel && allowedUsers.has(message.author?.id)
-    && !message.author.bot && !message.webhook_id && (message.type === 0 || message.type === 19);
+  const canRead = message => message.channel_id === channel && validId(message.author?.id)
+    && !message.author.bot && !message.author.system && !message.webhook_id && (message.type === 0 || message.type === 19);
   const messagesPath = `${discordApi}/channels/${channel}/messages`;
 
   function validateMessage(message) {
@@ -78,7 +76,6 @@ export function createDiscordClient(env) {
 
   return {
     channel,
-    users,
     canRead,
     async list({ before, limit = pageSize } = {}) {
       const query = new URLSearchParams({ limit });

@@ -8,7 +8,7 @@ export function requireDay(day) {
   throw new RangeError("出費日の指定は実在する日付（YYYY-MM-DD）にしてください。");
 }
 
-function expenseFilter({ from, to, item, category, userId, channelId, months, minAmount, maxAmount }) {
+function expenseFilter({ from, to, item, category, userId, userIds, channelId, months, minAmount, maxAmount }) {
   const conditions = ["deleted_at IS NULL"];
   const values = [];
   if (from !== undefined) {
@@ -35,6 +35,10 @@ function expenseFilter({ from, to, item, category, userId, channelId, months, mi
   if (userId !== undefined) {
     conditions.push("user_id = ?");
     values.push(userId);
+  }
+  if (userIds !== undefined) {
+    conditions.push("user_id IN (SELECT value FROM json_each(?))");
+    values.push(JSON.stringify(userIds));
   }
   if (channelId !== undefined) {
     conditions.push("channel_id = ?");
@@ -168,11 +172,11 @@ export function compareMonthBreakdown(breakdown, month, previousMonth) {
   };
 }
 
-export async function compareExpenseMonth(db, month, { item, category, userId, channelId } = {}) {
+export async function compareExpenseMonth(db, month, { item, category, userId, userIds, channelId } = {}) {
   if (typeof month !== "string" || !/^\d{4}-\d{2}$/.test(month) || month.startsWith("0000-")) {
     throw new RangeError("対象月は YYYY-MM で指定してください。");
   }
   const previousMonth = shiftMonth(month, -1);
-  const breakdown = await getMonthBreakdown(db, [previousMonth, month], { item, category, userId, channelId });
+  const breakdown = await getMonthBreakdown(db, [previousMonth, month], { item, category, userId, userIds, channelId });
   return compareMonthBreakdown(breakdown, month, previousMonth);
 }

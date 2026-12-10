@@ -96,18 +96,17 @@ export async function markMessageDeleted(db, id, checkedAt, notify = false) {
   ]);
 }
 
-export async function messagesToReview(db, channel, users, hadExpenses, now, limit) {
+export async function messagesToReview(db, channel, hadExpenses, now, limit) {
   // Select 7-day rows through the date index before sorting recent chat by last check.
   // Sorting all chat by last check would repeatedly scan expired rows.
   const source = hadExpenses ? "discord_messages WHERE had_expenses = 1"
-    : "discord_messages INDEXED BY discord_messages_recent_review WHERE had_expenses = 0 AND posted_at >= ?5";
-  const args = [channel, now - 15 * 60 * 1000, JSON.stringify(users), limit];
+    : "discord_messages INDEXED BY discord_messages_recent_review WHERE had_expenses = 0 AND posted_at >= ?4";
+  const args = [channel, now - 15 * 60 * 1000, limit];
   if (!hadExpenses) args.push(now - recentMessageMs);
   const { results } = await db.prepare(`
     SELECT message_id, user_id, revision FROM ${source}
       AND channel_id = ?1 AND deleted_at IS NULL AND checked_at <= ?2
-      AND user_id IN (SELECT value FROM json_each(?3))
-    ORDER BY checked_at, message_id LIMIT ?4
+    ORDER BY checked_at, message_id LIMIT ?3
   `).bind(...args).all();
   return results;
 }
