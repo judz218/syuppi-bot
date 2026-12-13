@@ -7,9 +7,18 @@ const help = [
   "集計の質問は「? 今月いくら使った？」のように投稿します。",
   "!link @ユーザー ／ !accept [@申請元] ／ !reject [@申請元]",
   "!accounts ／ !unlink ／ !help",
+  "/sync ／ /ask ／ /total ／ /link ／ /accept ／ /reject ／ /accounts ／ /unlink ／ /help",
   "申請は24時間有効です。相手にはこのチャンネルへの投稿権限が必要です。",
   consent
 ].join("\n");
+export const householdHelp = help;
+
+export async function accountList(db, channel, user) {
+  const scope = await householdScope(db, channel, user);
+  return scope.group
+    ? [`紐づけ済み（${scope.users.length}アカウント）`, ...scope.users.map(id => `<@${id}>`)].join("\n")
+    : "このアカウントは未連携です。";
+}
 
 export function readCommand(message) {
   const match = /^!(link|accept|reject|accounts|unlink|help)(?:\s+([\s\S]*))?$/u.exec(message.content.trim());
@@ -49,6 +58,7 @@ export async function householdScope(db, channel, user) {
 }
 
 const pending = `SELECT message_id FROM household_commands WHERE channel_id = ?1 AND processed_token IS NULL
+  AND interaction = 0
   ORDER BY length(message_id), message_id LIMIT 1`;
 
 async function commandPlan(db, command, now, canLink) {
@@ -68,7 +78,10 @@ async function commandPlan(db, command, now, canLink) {
     if (facts.duplicate) return { reply: "すでに有効な申請があります。" };
     if (posted + requestLifetime <= now) return { reply: "申請の有効期限が切れています。再申請してください。" };
     if (!await canLink(target, now)) return { reply: "申請先はこのチャンネルに投稿できる一般ユーザーではありません。" };
-    return { request: target, reply: `<@${target}> に紐づけを申請しました。申請先本人は24時間以内に !accept <@${user}> または !reject <@${user}> を投稿してください。\n${consent}` };
+    const instructions = command.interaction
+      ? `<@${target}> に <@${user}> から紐づけ申請が届きました。申請先本人は24時間以内に /accept または /reject を実行できます（!accept <@${user}> ／ !reject <@${user}> も使えます）。`
+      : `<@${target}> に紐づけを申請しました。申請先本人は24時間以内に !accept <@${user}> または !reject <@${user}> を投稿してください。`;
+    return { request: target, reply: `${instructions}\n${consent}` };
   }
 
   if (operation === "accounts") return { accounts: true };
@@ -86,11 +99,11 @@ async function commandPlan(db, command, now, canLink) {
     LIMIT 2
   `).bind(channel, user, now, posted, target).all();
   if (!results.length) return { reply: "あなた宛ての有効な申請がありません。" };
-  if (results.length > 1) return { reply: `申請元を指定してください。!${operation} @申請元` };
+  if (results.length > 1) return { reply: `申請元を指定してください。/${operation} または !${operation} @申請元` };
   const requester = results[0].requester;
   if (operation === "reject") return { requester, reply: "紐づけ申請を拒否しました。" };
   if (results[0].disclosed_at == null || results[0].disclosed_at > posted) {
-    return { reply: "過去の出費の共有について記載した申請返信を確認してから、もう一度 !accept を投稿してください。" };
+    return { reply: "過去の出費の共有について記載した申請返信を確認してから、もう一度 /accept または !accept を実行してください。" };
   }
   const other = await householdScope(db, channel, requester);
   if (own.group && other.group) return { requester, reply: "現在のグループ構成では承認できません。再申請してください。" };
@@ -104,7 +117,7 @@ async function commitPlan(db, command, plan, version, now) {
   const guard = "EXISTS (SELECT 1 FROM household_commands WHERE message_id = ? AND processed_token = ?)";
   const statements = [db.prepare(`
     UPDATE household_commands SET processed_token = ?2
-    WHERE message_id = ?3 AND message_id = (${pending})
+    WHERE message_id = ?3 AND processed_token IS NULL AND (interaction = 1 OR message_id = (${pending}))
       AND coalesce((SELECT version FROM household_versions WHERE channel_id = ?1), 0) = ?4
   `).bind(channel, token, id, version)];
   const add = (sql, ...values) => statements.push(db.prepare(sql).bind(...values, id, token));
@@ -147,11 +160,37 @@ async function commitPlan(db, command, plan, version, now) {
     ON CONFLICT (channel_id) DO UPDATE SET version = version + 1
   `, channel);
   add(`
-    INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, message_id, payload, available_at)
-    SELECT ?, ?, ?, 'registration', ?, ?, ? WHERE ${guard}
-  `, `command:${id}`, channel, user, id, JSON.stringify({ commandReply: plan.reply ?? null, accounts: plan.accounts, invite: Boolean(plan.request) }), now);
+    INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, message_id, payload, available_at, state)
+    SELECT ?, ?, ?, 'registration', ?, ?, ?, ? WHERE ${guard}
+  `, `command:${id}`, channel, user, id, JSON.stringify({
+    commandReply: plan.reply ?? null, accounts: plan.accounts, invite: Boolean(plan.request), interaction: Boolean(command.interaction)
+  }), now, command.interaction && !plan.request ? "skipped" : "pending");
   const [result] = await db.batch(statements);
   return result.meta.changes === 1;
+}
+
+export async function processHouseholdInteraction(db, { id, channel_id, user_id, operation, target_id, posted_at }, now, canLink) {
+  if (operation === "accounts") return { commandReply: await accountList(db, channel_id, user_id) };
+  await db.prepare(`
+    INSERT INTO household_commands (message_id, channel_id, user_id, operation, target_id, posted_at, interaction)
+    VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT (message_id) DO NOTHING
+  `).bind(id, channel_id, user_id, operation, target_id, posted_at).run();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const command = await db.prepare(`
+      SELECT household_commands.*, coalesce(household_versions.version, 0) AS version
+      FROM household_commands LEFT JOIN household_versions USING (channel_id)
+      WHERE message_id = ? AND interaction = 1
+    `).bind(id).first();
+    if (!command) throw new Error("Missing interaction command");
+    if (!command.processed_token) {
+      const plan = await commandPlan(db, command, now, canLink);
+      if (!await commitPlan(db, command, plan, command.version, now)) continue;
+    }
+    const result = await db.prepare("SELECT payload FROM discord_notifications WHERE notice_key = ?")
+      .bind(`command:${id}`).first();
+    return JSON.parse(result.payload);
+  }
+  return { commandReply: "別のアカウント操作と重なりました。もう一度お試しください。" };
 }
 
 export async function processHouseholdCommands(db, channel, now, canLink, limit = 2) {

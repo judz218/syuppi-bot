@@ -6,6 +6,8 @@ import { createLinkEligibility } from "./discord-link-eligibility.js";
 import { postponeDiscord } from "./notification-store.js";
 import { processHouseholdCommands } from "./households.js";
 import { processExpenseQuestion } from "./expense-questions.js";
+import { handleInteraction } from "./discord-interactions.js";
+import { withSyncGate } from "./sync-gate.js";
 
 export async function readMessages(env) {
   const client = createDiscordClient(env);
@@ -19,25 +21,29 @@ export async function processDiscord(env) {
 }
 
 export default {
+  fetch: handleInteraction,
   async scheduled(controller, env) {
     if (env.SYNC_ENABLED === "false") return;
     const now = controller?.scheduledTime ?? Date.now();
     try {
-      const synced = await syncDiscord(env, now, { notifications: true });
-      if (!synced) return;
-      if (synced.readyForReport) {
-        try {
-          await processHouseholdCommands(env.DB, synced.client.channel, Math.max(Date.now(), now), createLinkEligibility(env));
-        } catch (error) {
-          if (error.status !== 429) throw error;
-          await postponeDiscord(env.DB, synced.client.channel, Math.max(Date.now(), now) + error.retryAfterMs);
-          return;
+      const questionClient = await withSyncGate(env.DB, env.DISCORD_CHANNEL_ID?.trim() ?? "", false, async () => {
+        const synced = await syncDiscord(env, now, { notifications: true });
+        if (!synced) return;
+        if (synced.readyForReport) {
+          try {
+            await processHouseholdCommands(env.DB, synced.client.channel, Math.max(Date.now(), now), createLinkEligibility(env));
+          } catch (error) {
+            if (error.status !== 429) throw error;
+            await postponeDiscord(env.DB, synced.client.channel, Math.max(Date.now(), now) + error.retryAfterMs);
+            return;
+          }
         }
-      }
-      const idle = await sendExpenseNotifications(env, synced.client, now, synced.readyForReport);
-      if (synced.readyForReport && idle) {
+        const idle = await sendExpenseNotifications(env, synced.client, now, synced.readyForReport);
+        if (synced.readyForReport && idle) return synced.client;
+      });
+      if (questionClient) {
         try {
-          await processExpenseQuestion(env, synced.client, now);
+          await processExpenseQuestion(env, questionClient, now);
         } catch {
           console.warn("質問処理を完了できませんでした。次回以降の定期処理で再開します。");
         }

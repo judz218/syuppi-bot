@@ -1,4 +1,4 @@
-import { householdScope } from "./households.js";
+import { accountList, householdScope } from "./households.js";
 import { createDiscordOutput, escapeDiscordText } from "./discord-output.js";
 import { DiscordError, retryableDiscordStatus } from "./discord.js";
 import { compareMonthBreakdown, getMonthBreakdown, lastDayOfMonth, shiftMonth } from "./expense-reports.js";
@@ -64,20 +64,16 @@ async function deliver(db, output, job, day, now) {
   const month = day.slice(0, 7);
   const previous = shiftMonth(month, -1);
   if (job.notice_key.startsWith("command:")) {
-    let { commandReply, accounts, invite } = JSON.parse(job.payload);
+    let { commandReply, accounts, invite, interaction } = JSON.parse(job.payload);
     if (invite) {
       const request = await db.prepare(`
-        SELECT 1 FROM household_requests WHERE channel_id = ? AND requester = ?
+        SELECT recipient FROM household_requests WHERE channel_id = ? AND requester = ?
           AND request_message_id = ? AND expires_at > ?
       `).bind(job.channel_id, job.user_id, job.message_id, now).first();
       if (!request) return null;
+      if (interaction) return output.sendMessage({ content: commandReply, notifyUser: request.recipient }, job.notice_key);
     }
-    if (accounts) {
-      const scope = await householdScope(db, job.channel_id, job.user_id);
-      commandReply = scope.group
-        ? [`紐づけ済み（${scope.users.length}アカウント）`, ...scope.users.map(id => `<@${id}>`)].join("\n")
-        : "このアカウントは未連携です。";
-    }
+    if (accounts) commandReply = await accountList(db, job.channel_id, job.user_id);
     const message = commandReply.length <= 2000 ? { content: commandReply }
       : { content: "紐づけ済みアカウントの一覧を添付しました。", attachment: commandReply };
     return output.reply(job.message_id, message, job.notice_key);
@@ -130,7 +126,7 @@ async function deliver(db, output, job, day, now) {
   return output.reply(job.message_id, registrationContent(lines, touchedMonths, totals, edited), job.notice_key);
 }
 
-export async function sendExpenseNotifications(env, client, now, readyForReport) {
+export async function sendExpenseNotifications(env, client, now, readyForReport, noticeKey = null) {
   const db = env.DB;
   const day = tokyoDate.format(now);
   if (readyForReport) {
@@ -140,8 +136,8 @@ export async function sendExpenseNotifications(env, client, now, readyForReport)
   const output = createDiscordOutput(env);
 
   // Bound both fetches and D1 calls across notification and synchronization work.
-  for (let index = 0; index < 2; index++) {
-    const job = await claimNotice(db, client.channel, Math.max(Date.now(), now));
+  for (let index = 0; index < (noticeKey ? 1 : 2); index++) {
+    const job = await claimNotice(db, client.channel, Math.max(Date.now(), now), noticeKey);
     if (!job) return index === 0;
     if (job.attempts > maxAttempts) {
       await finishNotice(db, job, { state: "failed", now, error: "送信試行上限" });

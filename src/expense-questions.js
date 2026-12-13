@@ -21,7 +21,7 @@ function quotaError(error) {
     || /\b3036\b|daily free allocation/i.test(error?.message ?? "");
 }
 
-async function prepareAnswer(env, job, now) {
+export async function prepareAnswer(env, job, now) {
   if (job.question === null) return { answer: clarifyQuestion, issue: "input" };
   if (typeof env.AI?.run !== "function") return { answer: unavailable, issue: "unavailable" };
   const limit = dailyLimit(env.AI_DAILY_LIMIT, 20);

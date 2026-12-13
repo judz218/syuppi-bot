@@ -120,7 +120,7 @@ npm.cmd exec -- wrangler d1 execute syuppi-expenses-prod --remote --config .\wra
 
 ## 6. 定期処理を開始して確認する
 
-`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、新しく投稿した出費だけに登録返信が来ることを確認します。初回の正常な取得後には最新の終了月またはその比較前月に有効な出費があるグループについて、終了月のレポートが作成されます。過去ログの取得位置はステップ5から引き継ぎます。
+`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["* * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、新しく投稿した出費だけに登録返信が来ることを確認します。初回の正常な取得後には最新の終了月またはその比較前月に有効な出費があるグループについて、終了月のレポートが作成されます。過去ログの取得位置はステップ5から引き継ぎます。
 
 ```powershell
 npm.cmd exec -- wrangler deploy --config .\wrangler.production.toml
@@ -140,3 +140,11 @@ Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboar
 5. データ変更を元に戻す必要があるときは、停止後に本番をエクスポートして保管します。D1 の Time Travel で復元可能時点と対象 DB を確認し、復元後に消える変更を把握したうえで復元します。版の切り戻しで D1 の中身は戻りません。DB を戻すと Discord に送信済みの通知履歴まで戻るため、再送の影響を確認してから Cron を再開します。
 
 [Worker の切り戻し](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/) [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
+
+## 8. 稼働中の環境でスラッシュコマンドを有効にする
+
+1. セクション7の停止手順に従い、既存の本番 D1 に `0007_discord_interactions.sql` を適用します。セクション3の `--config` 付きマイグレーションコマンドを使い、取得位置と既存データを引き継ぎます。
+2. Discord Developer Portal の General Information で Application ID と Public Key を確認し、本番設定の `[vars]` に `DISCORD_APPLICATION_ID`、`DISCORD_PUBLIC_KEY`、`DISCORD_GUILD_ID`（対象サーバー ID）を設定します。既存の Bot トークンとチャンネル ID は引き続き本番のバインディングを使います。アプリを対象サーバーへ `applications.commands` スコープでインストール済みであることを確認します。[Discord Application Commands](https://docs.discord.com/developers/interactions/application-commands)
+3. 本番設定で `workers_dev = true` にするか、Cloudflare のカスタムドメインを割り当て、公開 HTTPS URL を用意します。プレビューURLは無効のままにします。Worker を本番設定でデプロイし、Developer Portal の Interactions Endpoint URL に `https://<Worker のホスト>/interactions` を保存します。Discord の署名付き PING はメンテナンス中でも応答します。[Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) [Discord Interactions](https://docs.discord.com/developers/interactions/receiving-and-responding)
+4. ローカルの `.dev.vars` に対象サーバーとアプリの ID を追加し、既存の対象チャンネル ID と Bot トークンを使って `npm.cmd run register:discord` を実行します。指定サーバーの9コマンドを同名で登録・更新します。
+5. 本番設定を `SYNC_ENABLED = "true"`、`crons = ["* * * * *"]` にして再デプロイします。`/help` と `/total`、通常出費と `/sync` の連打、`/ask`、2アカウントによる申請・承認・解除、対象外チャンネルでの拒否を確認します。1分間隔の稼働後に D1 の書き込み件数と Worker の実行状況を確認します。

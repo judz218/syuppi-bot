@@ -48,6 +48,7 @@ before(async () => {
     VALUES ('legacy-question', ?, ?, 0, '既存の回答', 'ready', 0)
   `).bind(channelId, firstUser).run();
   await migrate("0006_households.sql");
+  await migrate("0007_discord_interactions.sql");
   const legacy = await db.prepare("SELECT answer, household_members FROM expense_questions WHERE message_id = 'legacy-question'").first();
   assert.deepEqual(legacy, { answer: "既存の回答", household_members: JSON.stringify([firstUser]) });
   assert.equal((await getExpenseSummary(db)).total, 100);
@@ -56,7 +57,7 @@ before(async () => {
 beforeEach(async () => {
   await db.batch(["household_members", "household_groups", "household_requests", "household_commands",
     "household_versions", "household_ai_calls", "household_report_scan", "expenses", "discord_messages", "discord_sync",
-    "discord_notifications", "expense_questions", "expense_ai_usage"]
+    "discord_notifications", "expense_questions", "expense_ai_usage", "discord_sync_gate", "discord_interaction_receipts"]
     .map(table => db.prepare(`DELETE FROM ${table}`)));
 });
 
@@ -1030,9 +1031,167 @@ test("通知の一時エラーが続いたとき試行上限で停止する", as
   assert.equal((await getExpenseSummary(db)).total, 50);
 });
 
-test("停止設定ではWorkerが外部通信もD1処理も開始せず、公開ハンドラーを持たない", async () => {
-  assert.equal(worker.fetch, undefined);
+test("停止設定の定期処理と未設定のHTTP処理はD1を使用しない", async () => {
+  assert.equal((await worker.fetch(new Request("https://example.test/interactions", { method: "POST" }), {})).status, 404);
   await worker.scheduled(null, { SYNC_ENABLED: "false", get DB() { assert.fail("停止中にD1へアクセス"); } });
+});
+
+async function interactionFixture() {
+  const keys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const publicKey = Buffer.from(await crypto.subtle.exportKey("raw", keys.publicKey)).toString("hex");
+  const app = "100000000000000071";
+  const guild = "100000000000000072";
+  const env = { ...envFor(db), DISCORD_PUBLIC_KEY: publicKey, DISCORD_APPLICATION_ID: app, DISCORD_GUILD_ID: guild };
+  let sequence = 0n;
+  function command(name, options, user = firstUser) {
+    const id = (BigInt(snowflakeAt(Date.now())) + sequence++).toString();
+    return { type: 2, application_id: app, guild_id: guild, channel: { id: channelId, type: 0 },
+      id, token: `token-${id}`, member: { user: { id: user }, permissions: "3072" },
+      data: { type: 1, name, options } };
+  }
+  async function invoke(payload, { stale = false, tamper = false, runtime = env } = {}) {
+    const body = JSON.stringify(payload);
+    const timestamp = String(Math.floor(Date.now() / 1000) - (stale ? 301 : 0));
+    const signature = await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(timestamp + body));
+    const pending = [];
+    const response = await worker.fetch(new Request("https://example.test/interactions", {
+      method: "POST", body: body + (tamper ? " " : ""),
+      headers: { "X-Signature-Timestamp": timestamp, "X-Signature-Ed25519": Buffer.from(signature).toString("hex") }
+    }), runtime, { waitUntil: job => pending.push(job) });
+    return { status: response.status, payload: response.ok ? await response.json() : null, done: Promise.all(pending) };
+  }
+  return { env, command, invoke, app, guild };
+}
+
+test("Interactions は正しい署名のPINGを返し、改変・期限切れ・対象外・投稿権限なしを拒否する", async () => {
+  const { env, app, command, invoke } = await interactionFixture();
+  const runtime = { ...env, get DB() { assert.fail("D1 accessed"); } };
+  const ping = { type: 1, application_id: app };
+  assert.deepEqual((await invoke(ping, { runtime })).payload, { type: 1 });
+  assert.equal((await invoke(ping, { runtime, tamper: true })).status, 401);
+  assert.equal((await invoke(ping, { runtime, stale: true })).status, 401);
+  const help = command("help");
+  assert.match((await invoke(help, { runtime })).payload.data.content, /\/total/);
+  const denied = [
+    { ...help, guild_id: null },
+    { ...help, channel: { id: firstUser } },
+    { ...help, member: { ...help.member, permissions: "1024" } }
+  ];
+  for (const payload of denied) {
+    const response = await invoke(payload, { runtime });
+    assert.match(response.payload.data.content, /投稿可能なメンバー/);
+  }
+});
+
+test("/sync は定期処理と排他で新着を1回登録・通知し、連続手動起動を制限する", async t => {
+  const { env, command, invoke } = await interactionFixture();
+  const now = Date.now();
+  const previous = messageAt(now - 60_000, "旧 100");
+  const next = messageAt(now - 5_000, "新着 250");
+  await db.prepare("INSERT INTO discord_sync (channel_id, last_message_id) VALUES (?, ?)").bind(channelId, previous.id).run();
+  const writes = recordDiscordWrites();
+  const replies = [];
+  let listCount = 0;
+  let enter;
+  let release;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    const target = new URL(url);
+    if (options.method === "PATCH") {
+      replies.push(JSON.parse(options.body).content);
+      return Response.json({});
+    }
+    if (options.method === "POST") return writes.write(target, options);
+    listCount++;
+    enter();
+    await resume;
+    return Response.json([next, previous]);
+  });
+  const manual = await invoke(command("sync"));
+  assert.deepEqual(manual.payload, { type: 5, data: { flags: 64 } });
+  try {
+    await Promise.race([entered, manual.done.then(() => assert.fail("Manual sync did not fetch"))]);
+    await tick(env, now);
+    const competing = await invoke(command("sync"));
+    await competing.done;
+    assert.equal(listCount, 1);
+  } finally {
+    release();
+  }
+  await manual.done;
+  await (await invoke(command("sync"))).done;
+  assert.equal(listCount, 1);
+  assert.deepEqual(replies.map(reply => /60秒/.test(reply)), [true, false, true]);
+  assert.equal(writes.attempts.length, 1);
+  assert.equal((await getExpenseSummary(db)).total, 250);
+});
+
+test("/ask の再送はAIを二重消費せず、/total とともに本人の集計を非公開で返す", async t => {
+  const { env, command, invoke } = await interactionFixture();
+  const now = Date.now();
+  await save(messageAt(now - 10_000, "品目 123"), messageAt(now - 9_000, "別の人 999", secondUser));
+  let calls = 0;
+  env.AI = { run: async () => { calls++; return { response: JSON.stringify({ operation: "total", period: "this_month" }) }; } };
+  const replies = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.match(url, /\/webhooks\/[^/]+\/[^/]+\/messages\/@original$/);
+    assert.equal(options.method, "PATCH");
+    assert.deepEqual(JSON.parse(options.body).allowed_mentions, { parse: [] });
+    replies.push(JSON.parse(options.body).content);
+    return Response.json({});
+  });
+  const ask = command("ask", [{ name: "question", type: 3, value: "今月いくら使った？" }]);
+  const results = await Promise.all([invoke(ask), invoke(ask), invoke(command("total"))]);
+  assert.ok(results.every(result => result.payload.data.flags === 64));
+  await Promise.all(results.map(result => result.done));
+  assert.equal(calls, 1);
+  assert.equal(replies.length, 2);
+  assert.ok(replies.every(content => /合計 123円/.test(content)));
+});
+
+test("/link の公開案内後にテキストとスラッシュの両方で同じ申請を操作できる", async t => {
+  const { env, command, invoke, guild } = await interactionFixture();
+  const sent = [];
+  const replies = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "PATCH") {
+      replies.push(JSON.parse(options.body).content);
+      return Response.json({});
+    }
+    if (options.method === "POST") {
+      sent.push(JSON.parse(options.body));
+      return Response.json({ id: "100000000000000073", channel_id: channelId });
+    }
+    if (url.endsWith(`/channels/${channelId}`)) return Response.json({ id: channelId, guild_id: guild, type: 0 });
+    if (url.endsWith(`/guilds/${guild}`)) return Response.json({ id: guild, roles: [{ id: guild, permissions: "3072" }] });
+    assert.match(url, new RegExp(`/members/${secondUser}$`));
+    return Response.json({ user: { id: secondUser }, roles: [] });
+  });
+  const link = command("link", [{ name: "user", type: 6, value: secondUser }]);
+  await (await invoke(link)).done;
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].message_reference, undefined);
+  assert.deepEqual(sent[0].allowed_mentions.users, [secondUser]);
+  assert.match(sent[0].content, /過去の出費を含む集計/);
+  const text = readCommand(messageAt(Date.now() + 100, "!accept", secondUser));
+  await enqueueCommands(db, [text]);
+  await processHouseholdCommands(db, channelId, text.posted, async () => true);
+  assert.ok((await householdScope(db, channelId, firstUser)).group);
+  await (await invoke(command("accounts"))).done;
+  await (await invoke(command("unlink"))).done;
+  assert.match(replies[1], /2アカウント/);
+  assert.match(replies[2], /解除しました/);
+  assert.equal((await householdScope(db, channelId, secondUser)).group, null);
+  await (await invoke(command("link", link.data.options))).done;
+  await (await invoke(command("accept"))).done;
+  assert.match(replies.at(-1), /有効な申請がありません/);
+  await (await invoke(command("reject", undefined, secondUser))).done;
+  assert.match(replies.at(-1), /拒否しました/);
+  await (await invoke(command("link", link.data.options))).done;
+  await (await invoke(command("accept", [{ name: "user", type: 6, value: firstUser }], secondUser))).done;
+  assert.match(replies.at(-1), /紐づけました/);
+  assert.ok((await householdScope(db, channelId, secondUser)).group);
 });
 
 const thirdAccount = "100000000000000008";

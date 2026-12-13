@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --test",
     "check:discord": "node --env-file=.dev.vars check-discord.js",
+    "register:discord": "node --env-file-if-exists=.dev.vars scripts/register-discord-commands.js",
     "import:discord": "node --env-file-if-exists=.dev.vars import-discord.js",
     "db:migrate": "wrangler d1 migrations apply syuppi-expenses-local --local",
     "dev": "wrangler dev --local --ip 127.0.0.1"

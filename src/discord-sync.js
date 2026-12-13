@@ -85,7 +85,7 @@ async function reviewMessages(db, client, now, notify) {
   }
 }
 
-export async function syncDiscord(env, now = Date.now(), { notifications = false } = {}) {
+export async function syncDiscord(env, now = Date.now(), { notifications = false, review = true } = {}) {
   const db = env.DB;
   if (!db) throw new Error("D1 バインディング DB が必要です。");
   const client = createDiscordClient(env);
@@ -104,7 +104,7 @@ export async function syncDiscord(env, now = Date.now(), { notifications = false
     const configured = Number(env.SYNC_PAGE_SIZE);
     const limit = Number.isInteger(configured) && configured >= 1 && configured <= syncPageSize ? configured : syncPageSize;
     const readyForReport = await syncNewMessages(db, client, state, now, notifications, env.DISCORD_BOT_TOKEN?.trim(), limit);
-    await reviewMessages(db, client, now, notifications && state.last_message_id !== null);
+    if (review) await reviewMessages(db, client, now, notifications && state.last_message_id !== null);
     return { client, readyForReport };
   } catch (error) {
     if (error.status !== 429) throw error;

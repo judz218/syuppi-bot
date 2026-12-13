@@ -125,7 +125,7 @@ export async function registrationIsCurrent(db, job) {
   return row?.current === 1;
 }
 
-export async function claimNotice(db, channel, now) {
+export async function claimNotice(db, channel, now, noticeKey = null) {
   const leaseMs = 120_000;
   return db.prepare(`
     UPDATE discord_notifications SET state = 'sending', claim_token = ?3,
@@ -133,11 +133,12 @@ export async function claimNotice(db, channel, now) {
     WHERE notice_key = (
       SELECT notice_key FROM discord_notifications
       WHERE channel_id = ?2 AND available_at <= ?1 AND state IN ('pending', 'retry', 'sending')
+        AND (?5 IS NULL OR notice_key = ?5)
         AND NOT EXISTS (SELECT 1 FROM discord_sync WHERE channel_id = ?2 AND retry_not_before > ?1)
       ORDER BY available_at, notice_key LIMIT 1
     )
     RETURNING *
-  `).bind(now, channel, crypto.randomUUID(), leaseMs).first();
+  `).bind(now, channel, crypto.randomUUID(), leaseMs, noticeKey).first();
 }
 
 export function finishNotice(db, job, { state, now, error = null, messageId = null, retryAt = now }) {
