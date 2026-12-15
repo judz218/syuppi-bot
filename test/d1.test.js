@@ -1,3 +1,4 @@
+import { categoryAliases, defaultCategory } from "../src/categories.js";
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -1092,6 +1093,7 @@ function checkHelp(data) {
     ["出費を記録する", "出費を確認する", "アカウント管理", "自動通知"]);
   const [record, review, accounts, notices] = embed.fields.map(f => f.value);
   assert.match(record, /`（日付） 品目 （カテゴリ） 金額`.*括弧内は省略/s);
+  assert.ok(record.includes("`/categories`"));
   assert.ok(record.includes("`カフェ 800`"));
   for (const name of ["sync", "ask", "total", "link", "accept", "reject", "accounts", "unlink", "help"]) {
     assert.ok([record, review, accounts].some(value => value.split("\n").some(line => line.startsWith("`/" + name + "` "))));
@@ -1120,6 +1122,23 @@ test("Interactions は正しい署名のPINGを返し、改変・期限切れ・
   for (const payload of denied) {
     const response = await invoke(payload, { runtime });
     assert.match(response.payload.data.content, /投稿可能なメンバー/);
+  }
+});
+
+test("/categories はAI・D1を使わず全カテゴリと別名を本人にだけ返す", async () => {
+  const { env, command, invoke } = await interactionFixture();
+  const runtime = { ...env, get AI() { assert.fail("AI accessed"); }, get DB() { assert.fail("D1 accessed"); } };
+  const { payload } = await invoke(command("categories"), { runtime });
+  assert.equal(payload.type, 4);
+  assert.equal(payload.data.flags, 64);
+  assert.deepEqual(payload.data.allowed_mentions.parse, []);
+  const rows = payload.data.content.split("\n");
+  assert.equal(rows.at(-1), `カテゴリを省略すると「${defaultCategory}」になります。`);
+  for (const [name, aliases] of Object.entries(categoryAliases)) {
+    const row = rows.find(line => line.startsWith(name));
+    assert.ok(row);
+    for (const alias of aliases) assert.ok(row.includes(alias));
+    if (!aliases.length) assert.equal(row, name);
   }
 });
 

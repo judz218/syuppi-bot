@@ -1,3 +1,4 @@
+import { categoryAliases, defaultCategory } from "./categories.js";
 import { discordApi, validId } from "./discord.js";
 import { syncDiscord } from "./discord-sync.js";
 import { createLinkEligibility } from "./discord-link-eligibility.js";
@@ -179,6 +180,12 @@ export async function handleInteraction(request, env, ctx) {
   const argument = commandArgument(interaction.data);
   if (!argument) return reply("コマンドと入力欄を確認してください。使い方は /help で確認できます。");
   if (interaction.data.name === "help") return reply(householdHelp);
+  if (interaction.data.name === "categories") {
+    const rows = Object.entries(categoryAliases).map(([name, aliases]) =>
+      aliases.length ? `${name}（別名：${aliases.join("、")}）` : name
+    );
+    return reply([...rows, "", `カテゴリを省略すると「${defaultCategory}」になります。`].join("\n"));
+  }
   ctx.waitUntil(completeInteraction(env, interaction, argument.value, signed.expiresAt));
   return Response.json({ type: 5, data: { flags: ephemeral } });
 }

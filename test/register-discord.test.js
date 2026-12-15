@@ -33,11 +33,18 @@ function setup(t, initial, status = [], persist = true) {
 test("resume after accept and retry only reject on 429", async t => {
   const api = setup(t, all.slice(0, 5), [429]);
   await api.run();
-  assert.deepEqual(api.posts, ["reject", "reject", "accounts", "unlink", "help"]);
+  assert.deepEqual(api.posts, ["reject", "reject", "accounts", "unlink", "help", "categories"]);
   assert.deepEqual(api.waits, [1250]);
   assert.equal(api.reads(), 2);
   assert.equal(api.logs.filter(s => s.includes("スキップ")).length, 5);
-  assert.match(api.logs.at(-1), /9\/9/);
+  assert.equal(api.logs.at(-1), "登録確認 10/10");
+});
+
+test("upgrade nine commands by registering only categories", async t => {
+  const api = setup(t, all.filter(c => c.name !== "categories"));
+  await api.run();
+  assert.deepEqual(api.posts, ["categories"]);
+  assert.equal(api.logs.at(-1), "登録確認 10/10");
 });
 
 test("unchanged commands need no writes", async t => {
@@ -64,14 +71,14 @@ test("persistent 429 stops writes after three retries", async t => {
 });
 
 test("403 is reported without retry", async t => {
-  const api = setup(t, all.slice(0, 8), [403]);
+  const api = setup(t, all.filter(c => c.name !== "help"), [403]);
   await assert.rejects(api.run(), /失敗/);
   assert.deepEqual(api.posts, ["help"]);
   assert.deepEqual(api.waits, []);
 });
 
-test("final check detects missing help even with nine entries", async t => {
-  const api = setup(t, [...all.slice(0, 8), { ...all[8], name: "other" }], [], false);
+test("final check detects missing categories even with ten entries", async t => {
+  const api = setup(t, [...all.slice(0, 9), { ...all[9], name: "other" }], [], false);
   await assert.rejects(api.run(), /失敗/);
-  assert.match(api.logs.at(-1), /8\/9/);
+  assert.equal(api.logs.at(-1), "登録確認 9/10");
 });

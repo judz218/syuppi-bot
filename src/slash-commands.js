@@ -23,5 +23,6 @@ export const slashCommands = [
   { name: "reject", description: "自分宛ての紐づけ申請を拒否します", options: [userOption(false, "申請元")] },
   { name: "accounts", description: "紐づけ済みのアカウントを表示します" },
   { name: "unlink", description: "自分のアカウントの紐づけを解除します" },
-  { name: "help", description: "出費の登録方法とコマンドを表示します" }
+  { name: "help", description: "出費の登録方法とコマンドを表示します" },
+  { name: "categories", description: "出費のカテゴリ名と入力できる別名を表示します" }
 ];
