@@ -355,7 +355,7 @@ test("古い出費と最近の雑談を個別確認し、金額・品目・カ�
   };
   details[1] = { ...chat, edited_timestamp: editedAt, content: "コーヒー 30" };
   await syncDiscord(envFor(db), time + 900_000);
-  assert.deepEqual(calls.filter(call => call.id).map(call => call.id), [initial.id, chat.id]);
+  assert.deepEqual(calls.filter(call => call.id).map(call => call.id), [chat.id, initial.id]);
   assert.deepEqual(await expenseRows(initial.id), [
     { line_number: 1, item: "本", amount: 450, category: "交際費", expense_date: "2027-01-31", deleted_at: null },
     { line_number: 2, item: "アイス カフェ", amount: 250, category: "趣味費", expense_date: "2026-12-04", deleted_at: null },
@@ -387,17 +387,19 @@ test("通信障害、権限不足、別の404、本文非公開では削除せ�
   } });
   await syncDiscord(envFor(db), time);
   listing.pop();
+  let retryTime = time;
   for (const mode of ["network", "forbidden", "channel", "malformed"]) {
     errorMode = mode;
-    await assert.rejects(syncDiscord(envFor(db), time + 900_000));
+    retryTime += 900_000;
+    await assert.rejects(syncDiscord(envFor(db), retryTime));
     assert.equal((await getExpenseSummary(db)).total, 150);
   }
   errorMode = "none";
   details[0] = { ...expense, edited_timestamp: "2027-02-02T00:14:00Z", content: "" };
-  await syncDiscord(envFor(db), time + 900_000);
+  await syncDiscord(envFor(db), retryTime + 900_000);
   assert.equal((await getExpenseSummary(db)).total, 150);
   details.pop();
-  await syncDiscord(envFor(db), time + 1_800_000);
+  await syncDiscord(envFor(db), retryTime + 1_800_000);
   assert.equal((await getExpenseSummary(db)).total, 0);
   assert.ok((await expenseRows(expense.id)).every(line => line.deleted_at));
   await save({ ...expense, edited_timestamp: "2027-02-02T00:35:00Z" });
@@ -1095,7 +1097,7 @@ function checkHelp(data) {
   assert.match(record, /`（日付） 品目 （カテゴリ） 金額`.*括弧内は省略/s);
   assert.ok(record.includes("`/categories`"));
   assert.ok(record.includes("`カフェ 800`"));
-  for (const name of ["sync", "ask", "total", "breakdown", "compare", "ranking", "history", "search", "link", "accept", "reject", "accounts", "unlink", "help"]) {
+  for (const name of ["sync", "refresh", "ask", "total", "breakdown", "compare", "ranking", "history", "search", "link", "accept", "reject", "accounts", "unlink", "help"]) {
     assert.ok([record, review, accounts].some(value => value.split("\n").some(line => line.startsWith("`/" + name + "` "))));
   }
   assert.match(accounts, /24時間.*申請先.*投稿権限.*全員.*過去の出費.*集計/s);
@@ -1185,6 +1187,146 @@ test("/sync は定期処理と排他で新着を1回登録・通知し、連続�
   assert.equal(writes.attempts.length, 1);
   assert.equal(writes.put.length, 1);
   assert.equal((await getExpenseSummary(db)).total, 250);
+});
+
+test("24時間の優先枠と古い出費・雑談の巡回枠を分け、5分後は未確認分を優先する", async t => {
+  const now = commandTime;
+  const recent = Array.from({ length: 6 }, (_, i) => messageAt(now - 1000 - i, "本 100"));
+  const old = Array.from({ length: 4 }, (_, i) => messageAt(now - 86_400_001 - i, "本 50"));
+  const chat = [messageAt(now - 2 * 86_400_000, "雑談"), messageAt(now - 3 * 86_400_000, "雑談")];
+  const listing = [...recent, ...old, ...chat];
+  const calls = mockDiscord(t, listing);
+  await syncDiscord(envFor(db), now);
+  await syncDiscord(envFor(db), now + 300_000);
+  assert.deepEqual(calls.filter(c => c.id).map(c => c.id), recent.slice(0, 3).map(m => m.id));
+  calls.length = 0;
+  await syncDiscord(envFor(db), now + 900_000);
+  const first = calls.filter(c => c.id).map(c => c.id);
+  assert.equal(first.length, 6);
+  assert.deepEqual(first.slice(0, 3), recent.slice(3).map(m => m.id));
+  calls.length = 0;
+  await syncDiscord(envFor(db), now + 1_200_000);
+  const second = calls.filter(c => c.id).map(c => c.id);
+  assert.equal(second.length, 6);
+  assert.deepEqual(new Set([...first, ...second]), new Set(listing.map(m => m.id)));
+});
+
+async function refreshFixture(t) {
+  let now = commandTime;
+  t.mock.method(Date, "now", () => now);
+  const { command, invoke, guild } = await interactionFixture();
+  const reads = [];
+  const messages = new Map();
+  const writes = recordDiscordWrites();
+  let response;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "PATCH") {
+      response = JSON.parse(options.body).content;
+      return Response.json({});
+    }
+    const target = new URL(url);
+    if (options.method !== "GET") return writes.write(target, options);
+    const path = "/api/v10/channels/" + channelId + "/messages";
+    if (target.pathname === path) return Response.json([]);
+    assert.equal(target.origin, "https://discord.com");
+    assert.ok(target.pathname.startsWith(path + "/"));
+    const id = target.pathname.split("/").at(-1);
+    reads.push(id);
+    const live = messages.get(id);
+    if (typeof live === "function") return live();
+    return live ? Response.json(live) : Response.json({ code: 10008 }, { status: 404 });
+  });
+  async function run(name, link) {
+    response = null;
+    const options = link ? [{ name: "link", type: 3, value: link }] : [];
+    const { payload, done } = await invoke(command(name, options));
+    assert.equal(payload.data.flags, 64);
+    await done;
+    return response ?? payload.data.content;
+  }
+  const link = id => "https://discord.com/channels/" + guild + "/" + channelId + "/" + id;
+  return { run, link, messages, reads, advance: () => { now += 61_000; } };
+}
+
+test("/sync は15分待たず編集と削除を反映し、古い投稿には触れない", async t => {
+  const { run, reads, messages, link, advance } = await refreshFixture(t);
+  const edited = messageAt(commandTime - 1000, "本 100");
+  const deleted = messageAt(commandTime - 2000, "映画 200");
+  const old = messageAt(commandTime - 90_000_000, "残す 50");
+  await save(edited, deleted, old);
+  advance();
+  messages.set(edited.id, { ...edited, edited_timestamp: new Date(commandTime).toISOString(), content: "本 300" });
+  assert.match(await run("sync"), /再確認は2件/);
+  assert.deepEqual(new Set(reads), new Set([edited.id, deleted.id]));
+  assert.equal(await run("total"), "合計 **350円**");
+  assert.match(await run("refresh", link(old.id)), /60秒/);
+  assert.equal(reads.length, 2);
+});
+
+test("/refresh は連携先の古い複数行を更新し、削除を直ちに集計から除外する", async t => {
+  const { run, link, messages, advance, reads } = await refreshFixture(t);
+  await commands([[1, firstUser, `!link ${mention(secondUser)}`], [2, secondUser, "!accept"]]);
+  const original = messageAt(commandTime - 10 * 86_400_000, "パン 100\n本 200\n映画 300", secondUser);
+  await save(original);
+  messages.set(original.id, { ...original, edited_timestamp: new Date(commandTime).toISOString(),
+    content: "2027/4/30 美容院 美容 450\nコーヒー 趣味 150" });
+  assert.match(await run("refresh", link(original.id)), /反映/);
+  assert.equal(await run("total"), "合計 **150円**");
+  assert.match(await run("search"), /コーヒー.*趣味費.*150円/);
+  assert.match(await run("history"), /2027-04　450円/);
+  assert.match(await run("ranking"), /コーヒー/);
+  assert.match(await run("breakdown"), /趣味費.*100%/);
+  assert.match(await run("compare"), /差額 -300円/);
+  assert.match(await run("refresh", link(original.id)), /60秒/);
+  assert.equal(reads.length, 1);
+  advance();
+  messages.delete(original.id);
+  assert.match(await run("refresh", link(original.id)), /削除/);
+  assert.match(await run("total"), /ありません/);
+  assert.ok((await expenseRows(original.id)).every(row => row.deleted_at));
+});
+
+test("/refresh は他サーバー・他チャンネル・第三者・偽リンクを拒否する", async t => {
+  const { run, link, reads, messages, advance } = await refreshFixture(t);
+  const other = messageAt(commandTime - 10, "秘密 10", secondUser);
+  await save(other);
+  const url = link(other.id);
+  for (const invalid of [url.replace(channelId, firstUser), url.replace(/channels\/\d+/, "channels/" + firstUser),
+    url.replace("discord.com", "discord.com.example.org"), url + "/extra"]) {
+    assert.match(await run("refresh", invalid), /メッセージリンク/);
+  }
+  assert.match(await run("refresh", url), /本人または/);
+  assert.equal(reads.length, 0);
+  advance();
+  const unseen = messageAt(commandTime - 20, "別 1000", secondUser);
+  messages.set(unseen.id, unseen);
+  assert.match(await run("refresh", link(unseen.id)), /本人または/);
+  assert.equal((await getExpenseSummary(db)).total, 10);
+});
+
+test("/refresh は本人の投稿で通信失敗・権限不足・別の404・429を削除扱いせず待機期限を守る", async t => {
+  const { run, link, messages, reads, advance } = await refreshFixture(t);
+  const original = messageAt(commandTime - 1000, "本 100");
+  await save(original);
+  for (const failure of [
+    () => { throw new TypeError("offline"); },
+    () => Response.json({ code: 50013 }, { status: 403 }),
+    () => Response.json({ code: 10003 }, { status: 404 }),
+    () => Response.json({ ...original, content: "" }),
+    () => Response.json({ retry_after: 180 }, { status: 429 })
+  ]) {
+    messages.set(original.id, failure);
+    assert.match(await run("refresh", link(original.id)), /変更していません|取得制限/);
+    assert.equal(await run("total"), "合計 **100円**");
+    advance();
+  }
+  assert.match(await run("refresh", link(original.id)), /取得制限/);
+  assert.equal(reads.length, 5);
+  advance();
+  advance();
+  messages.set(original.id, { ...original, content: "本 500", edited_timestamp: new Date(commandTime).toISOString() });
+  assert.match(await run("refresh", link(original.id)), /反映/);
+  assert.equal(await run("total"), "合計 **500円**");
 });
 
 async function reportFixture(t) {

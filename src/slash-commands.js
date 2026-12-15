@@ -45,5 +45,8 @@ export const slashCommands = [
   { name: "accounts", description: "紐づけ済みのアカウントを表示します" },
   { name: "unlink", description: "自分のアカウントの紐づけを解除します" },
   { name: "help", description: "出費の登録方法とコマンドを表示します" },
-  { name: "categories", description: "出費のカテゴリ名と入力できる別名を表示します" }
+  { name: "categories", description: "出費のカテゴリ名と入力できる別名を表示します" },
+  { name: "refresh", description: "本人または連携先の投稿を1件再確認します", options: [
+    { type: 3, name: "link", description: "このチャンネルのメッセージリンク", required: true, max_length: 300 }
+  ] }
 ];

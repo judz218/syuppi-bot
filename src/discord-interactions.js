@@ -1,6 +1,6 @@
 import { categoryAliases, defaultCategory } from "./categories.js";
 import { discordApi, validId } from "./discord.js";
-import { syncDiscord } from "./discord-sync.js";
+import { messageLinkId, refreshExpense, syncDiscord } from "./discord-sync.js";
 import { createLinkEligibility } from "./discord-link-eligibility.js";
 import { slashReport } from "./slash-reports.js";
 import { sendExpenseNotifications } from "./expense-notifications.js";
@@ -85,13 +85,16 @@ async function runCommand(env, interaction, argument) {
   const { id, data: { name }, member: { user } } = interaction;
   const channel = env.DISCORD_CHANNEL_ID.trim();
   const now = Date.now();
-  if (name === "sync") {
+  if (name === "sync" || name === "refresh") {
+    const target = name === "refresh" ? messageLinkId(argument.link, env.DISCORD_GUILD_ID.trim(), channel) : null;
+    if (name === "refresh" && !target) return "このチャンネルのDiscordメッセージリンクを指定してください。";
     const result = await withSyncGate(env.DB, channel, true, async () => {
-      const synced = await syncDiscord(env, now, { notifications: true, review: false });
+      if (target) return refreshExpense(env, user.id, target, now);
+      const synced = await syncDiscord(env, now, { notifications: true, review: "recent" });
       if (!synced) return "Discord API の取得制限中です。時間をおいてお試しください。";
       await sendExpenseNotifications(env, synced.client, now, false);
-      return synced.readyForReport ? "新着出費の同期を完了しました。"
-        : "新着の取得を1ページ実行しました。残りの取得や再試行は定期同期で続けます。";
+      const status = synced.readyForReport ? "新着の同期が完了しました。" : "新着を1ページ取得しました。続きは定期同期で確認します。";
+      return status + "直近24時間の再確認は" + synced.reviewed + "件です。";
     });
     return result || "同期中、または前回の手動同期から60秒以内です。時間をおいてお試しください。";
   }

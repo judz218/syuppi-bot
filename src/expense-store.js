@@ -1,3 +1,4 @@
+import { snowflakeAt } from "./discord.js";
 import { deletionCheck, registrationNotice } from "./notification-store.js";
 
 export const recentMessageMs = 7 * 24 * 60 * 60 * 1000;
@@ -96,16 +97,36 @@ export async function markMessageDeleted(db, id, checkedAt, notify = false) {
   ]);
 }
 
+const priorityWindow = 86_400_000;
+
+export async function recentReviews(db, channel, now, limit) {
+  // Use the existing snowflake primary key to bound the scan to one day.
+  // Unary + prevents SQLite from picking the channel-wide review index instead.
+  // At a digit-width transition rely on posted_at alone.
+  const start = snowflakeAt(now - priorityWindow);
+  const end = snowflakeAt(now + 1);
+  const bounds = start.length === end.length ? "AND message_id >= ?5 AND message_id < ?6" : "";
+  const args = [channel, now - priorityWindow, now, limit];
+  if (bounds) args.push(start, end);
+  const { results } = await db.prepare(`
+    SELECT message_id, user_id, revision FROM discord_messages
+    WHERE +channel_id = ?1 AND posted_at >= ?2 AND checked_at < ?3 AND deleted_at IS NULL
+      ${bounds}
+    ORDER BY checked_at, had_expenses DESC, posted_at DESC, message_id LIMIT ?4
+  `).bind(...args).all();
+  return results;
+}
+
 export async function messagesToReview(db, channel, hadExpenses, now, limit) {
   // Select 7-day rows through the date index before sorting recent chat by last check.
   // Sorting all chat by last check would repeatedly scan expired rows.
   const source = hadExpenses ? "discord_messages WHERE had_expenses = 1"
-    : "discord_messages INDEXED BY discord_messages_recent_review WHERE had_expenses = 0 AND posted_at >= ?4";
-  const args = [channel, now - 15 * 60 * 1000, limit];
+    : "discord_messages INDEXED BY discord_messages_recent_review WHERE had_expenses = 0 AND posted_at >= ?5";
+  const args = [channel, now - 15 * 60 * 1000, limit, now - priorityWindow];
   if (!hadExpenses) args.push(now - recentMessageMs);
   const { results } = await db.prepare(`
     SELECT message_id, user_id, revision FROM ${source}
-      AND channel_id = ?1 AND deleted_at IS NULL AND checked_at <= ?2
+      AND channel_id = ?1 AND deleted_at IS NULL AND checked_at <= ?2 AND posted_at < ?4
     ORDER BY checked_at, message_id LIMIT ?3
   `).bind(...args).all();
   return results;

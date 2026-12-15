@@ -50,6 +50,7 @@ const measuredDb = {
 
 const env = {
   DB: measuredDb, DISCORD_BOT_TOKEN: "mock", DISCORD_CHANNEL_ID: channel,
+  AI_DAILY_LIMIT: "1", // Exercise the optional AI benchmark using only the mock below.
   AI: { async run() {
     usage.ai++;
     return { response: { operation: "top_item", period: "this_year", limit: 5 } };
@@ -68,7 +69,11 @@ globalThis.fetch = async (value, options) => {
   }
   usage.discord++;
   if (options.method === "POST") return Response.json({ id: "100000000000000003", channel_id: channel });
-  if (url.pathname !== route) return Response.json(message(url.pathname.slice(route.length + 1), priorDate, "過去の買い物 100"));
+  if (options.method === "PUT") return new Response(null, { status: 204 });
+  if (url.pathname !== route) {
+    const id = url.pathname.slice(route.length + 1);
+    return Response.json(listing.find(entry => entry.id === id) ?? message(id, priorDate, "過去の買い物 100"));
+  }
   const before = url.searchParams.get("before");
   const limit = Number(url.searchParams.get("limit"));
   const page = listing.filter(entry => before === null || BigInt(entry.id) < BigInt(before)).slice(0, limit);
@@ -122,7 +127,7 @@ try {
     });
     await cycle(count, "新着25件と通常通知", now + 900_000);
     await db.prepare("UPDATE discord_notifications SET state = 'sent' WHERE kind = 'registration'").run();
-    await cycle(count, "準備", now + 1_200_000);
+    await cycle(count, "直近と過去を巡回", now + 1_200_000);
     const questionTime = now + 1_300_000;
     listing.unshift(message(snowflakeAt(questionTime), new Date(questionTime).toISOString(), "? 今年一番お金を使った品目は？"));
     await cycle(count, "AI質問と年内品目ランキング", now + 1_500_000);

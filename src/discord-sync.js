@@ -1,9 +1,9 @@
-import { createDiscordClient, isNewer } from "./discord.js";
+import { createDiscordClient, isNewer, validId } from "./discord.js";
 import { parseExpenseLines } from "./expenses.js";
-import { markMessageDeleted, messageRevision, messagesToReview, saveExpenseMessages } from "./expense-store.js";
+import { markMessageDeleted, messageRevision, messagesToReview, recentReviews, saveExpenseMessages } from "./expense-store.js";
 import { postponeDiscord } from "./notification-store.js";
 import { questionText } from "./question-intent.js";
-import { enqueueCommands, readCommand } from "./households.js";
+import { enqueueCommands, householdScope, readCommand } from "./households.js";
 import { enqueueQuestions } from "./question-store.js";
 
 export const syncPageSize = 25;
@@ -61,28 +61,83 @@ async function syncNewMessages(db, client, state, now, notifications, botToken, 
   return meta.changes > 0 && finished;
 }
 
-async function reviewMessages(db, client, now, notify) {
-  for (const hadExpenses of [true, false]) {
-    const pending = await messagesToReview(db, client.channel, hadExpenses, now, reviewLimit);
-    const unchanged = [];
-    for (const { message_id: id, revision, user_id: userId } of pending) {
-      const message = await client.get(id);
-      if (message === null) {
-        await markMessageDeleted(db, id, now, notify);
-      } else if (client.canRead(message) && message.author.id === userId
-        && revision !== messageRevision(message)) {
-        await saveExpenseMessages(db, [{ message, expenses: parseExpenseLines(message), notify }], now);
-      } else {
-        unchanged.push(id);
-      }
+const recentLimit = 3;
+
+async function applyReview(db, client, stored, message, now, notify) {
+  if (message === null) {
+    await markMessageDeleted(db, stored.message_id, now, notify);
+    return "投稿の削除を集計に反映しました。";
+  }
+  if (!client.canRead(message) || (stored && message.author.id !== stored.user_id)) return null;
+  const revision = messageRevision(message);
+  if (revision === null) return null;
+  if (stored?.revision === revision) return "出費に変更はありません。";
+  if (stored?.revision && stored.revision > revision) return null;
+  const expenses = parseExpenseLines(message);
+  await saveExpenseMessages(db, [{ message, expenses, notify }], now);
+  return expenses.length ? "出費を再確認し、集計に反映しました。" : "有効な出費はありません。集計に反映しました。";
+}
+
+async function reviewMessages(db, client, now, notify, recentOnly) {
+  const pending = await recentReviews(db, client.channel, now, recentLimit);
+  if (!recentOnly) {
+    pending.push(...await messagesToReview(db, client.channel, true, now, reviewLimit));
+    pending.push(...await messagesToReview(db, client.channel, false, now, 1));
+  }
+  const checked = [];
+  let reviewed = 0;
+  try {
+    for (const row of pending) {
+      checked.push(row.message_id);
+      const message = await client.get(row.message_id);
+      if (await applyReview(db, client, row, message, now, notify)) reviewed++;
     }
-    if (unchanged.length > 0) {
+  } finally {
+    // Move attempted rows to the back even when a single post repeatedly fails.
+    if (checked.length) {
       await db.prepare(`
         UPDATE discord_messages SET checked_at = ?1
         WHERE message_id IN (SELECT value FROM json_each(?2)) AND checked_at < ?1 AND deleted_at IS NULL
-      `).bind(now, JSON.stringify(unchanged)).run();
+      `).bind(now, JSON.stringify(checked)).run();
     }
   }
+  return reviewed;
+}
+
+export function messageLinkId(link, guild, channel) {
+  const match = /^https:\/\/(?:(?:canary|ptb)\.)?discord\.com\/channels\/(\d+)\/(\d+)\/(\d+)\/?(?:\?[^#\s]*)?$/.exec(link.trim());
+  return match && match[1] === guild && match[2] === channel && validId(match[3]) ? match[3] : null;
+}
+
+export async function refreshExpense(env, user, id, now) {
+  const db = env.DB;
+  const client = createDiscordClient(env);
+  const denied = "本人または連携グループの投稿を指定してください。";
+  const limited = "Discord API の取得制限中です。時間をおいてお試しください。";
+  const stored = await db.prepare(`
+    SELECT message_id, channel_id, user_id, revision, deleted_at FROM discord_messages WHERE message_id = ?
+  `).bind(id).first();
+  const allowed = async author => author === user || (await householdScope(db, client.channel, user)).users.includes(author);
+  if (stored && (stored.channel_id !== client.channel || !await allowed(stored.user_id))) return denied;
+  if (stored?.deleted_at) return "削除済みの投稿です。";
+  const state = await db.prepare("SELECT retry_not_before FROM discord_sync WHERE channel_id = ?").bind(client.channel).first();
+  if (state?.retry_not_before > now) return limited;
+  let message;
+  try {
+    message = await client.get(id);
+  } catch (error) {
+    if (error.status === 429) {
+      await postponeDiscord(db, client.channel, Date.now() + error.retryAfterMs);
+      return limited;
+    }
+    return "投稿を取得できませんでした。権限とリンクを確認してください。出費は変更していません。";
+  }
+  // A missing post can only be attributed to an author using our saved record.
+  if (!message && !stored) return denied;
+  const author = message ? message.author?.id : stored.user_id;
+  if (!validId(author) || !await allowed(author)) return denied;
+  return await applyReview(db, client, stored, message, now, true)
+    ?? "投稿内容を確認できませんでした。出費は変更していません。";
 }
 
 export async function syncDiscord(env, now = Date.now(), { notifications = false, review = true } = {}) {
@@ -104,8 +159,8 @@ export async function syncDiscord(env, now = Date.now(), { notifications = false
     const configured = Number(env.SYNC_PAGE_SIZE);
     const limit = Number.isInteger(configured) && configured >= 1 && configured <= syncPageSize ? configured : syncPageSize;
     const readyForReport = await syncNewMessages(db, client, state, now, notifications, env.DISCORD_BOT_TOKEN?.trim(), limit);
-    if (review) await reviewMessages(db, client, now, notifications && state.last_message_id !== null);
-    return { client, readyForReport };
+    const reviewed = review ? await reviewMessages(db, client, now, notifications && state.last_message_id !== null, review === "recent") : 0;
+    return { client, readyForReport, reviewed };
   } catch (error) {
     if (error.status !== 429) throw error;
     const retryAt = Math.max(Date.now(), now) + error.retryAfterMs;

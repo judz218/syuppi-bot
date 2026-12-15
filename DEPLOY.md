@@ -144,10 +144,10 @@ Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboar
 
 ## 8. 稼働中の環境でスラッシュコマンドを有効にする
 
-今回の集計コマンド追加に新しいマイグレーションはありません。`0007` 適用済みの場合は手順1のマイグレーションを省略します。既存の本番設定でも `AI_DAILY_LIMIT = "0"` を確認してください。従来の10種類が登録済みなら `/total` の更新と5種類の新規登録が対象です。
+今回の同期改善と `/refresh` 追加に新しいマイグレーションはありません。`0007` 適用済みの場合は手順1のマイグレーションを省略します。既存の本番設定でも `AI_DAILY_LIMIT = "0"` を確認してください。従来の15種類が登録済みなら `/refresh` の追加だけが対象です。
 
 1. セクション7の停止手順に従い、既存の本番 D1 に `0007_discord_interactions.sql` を適用します。セクション3の `--config` 付きマイグレーションコマンドを使い、取得位置と既存データを引き継ぎます。
 2. Discord Developer Portal の General Information で Application ID と Public Key を確認し、本番設定の `[vars]` に `DISCORD_APPLICATION_ID`、`DISCORD_PUBLIC_KEY`、`DISCORD_GUILD_ID`（対象サーバー ID）を設定します。既存の Bot トークンとチャンネル ID は引き続き本番のバインディングを使います。アプリを対象サーバーへ `applications.commands` スコープでインストール済みであることを確認します。[Discord Application Commands](https://docs.discord.com/developers/interactions/application-commands)
 3. 本番設定の先頭で `compatibility_flags = ["fetch_redirect_error"]` を確認します。`workers_dev = true` にするか、Cloudflare のカスタムドメインを割り当て、公開 HTTPS URL を用意します。プレビューURLは無効のままにします。Worker を本番設定でデプロイし、Developer Portal の Interactions Endpoint URL に `https://<Worker のホスト>/interactions` を保存します。Discord の署名付き PING はメンテナンス中でも応答します。[Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) [Discord Interactions](https://docs.discord.com/developers/interactions/receiving-and-responding)
-4. ローカルの `.dev.vars` に対象サーバーとアプリの ID を追加し、既存の対象チャンネル ID と Bot トークンを使って `npm.cmd run register:discord` を実行します。一覧を取得し、未登録・変更済みのコマンドだけを登録します。HTTP 429 では `retry_after` に従い同じリクエストを最大3回再試行します。上限到達時は追加登録を停止します。失敗時は表示されたコマンドと原因を確認して再実行してください。再取得した一覧で「登録確認 15/15」と終了コード0を確認してから次へ進みます。
-5. 本番設定を `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` にして再デプロイします。`/total` のカテゴリ指定、`/breakdown` の割合、`/compare` の差額、`/ranking` の順序、`/history` の6か月表示、`/search` の明細と添付が本人だけに表示されることを確認します。`/help`、`/categories`、通常出費と `/sync` の連打、`/ask` の無効案内、2アカウントによる申請・承認・解除、対象外チャンネルでの拒否を確認します。5分間隔の稼働後に D1 の書き込み件数と Worker の実行状況を確認します。
+4. ローカルの `.dev.vars` に対象サーバーとアプリの ID を追加し、既存の対象チャンネル ID と Bot トークンを使って `npm.cmd run register:discord` を実行します。一覧を取得し、未登録・変更済みのコマンドだけを登録します。HTTP 429 では `retry_after` に従い同じリクエストを最大3回再試行します。上限到達時は追加登録を停止します。失敗時は表示されたコマンドと原因を確認して再実行してください。再取得した一覧で「登録確認 16/16」と終了コード0を確認してから次へ進みます。
+5. 本番設定を `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` にして再デプロイします。`/total` のカテゴリ指定、`/breakdown` の割合、`/compare` の差額、`/ranking` の順序、`/history` の6か月表示、`/search` の明細と添付が本人だけに表示されることを確認します。`/help`、`/categories`、通常出費と `/sync`・`/refresh` 共通の60秒制限、`/ask` の無効案内、2アカウントによる申請・承認・解除、対象外チャンネルでの拒否を確認します。直近の投稿を編集して `/sync`、過去の連携先の投稿を編集して `/refresh` で確認し、それぞれ `/total` を再実行します。対象外の投稿が拒否されることと、保存済みリンクで削除も反映されることを確認します。5分間隔の稼働後に D1 の書き込み件数と Worker の実行状況を確認します。

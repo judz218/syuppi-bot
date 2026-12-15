@@ -33,20 +33,19 @@ function setup(t, initial, status = [], persist = true) {
 test("resume after accept and retry only the interrupted request on 429", async t => {
   const api = setup(t, all.filter(c => ["sync", "ask", "total", "link", "accept"].includes(c.name)), [429]);
   await api.run();
-  assert.deepEqual(api.posts, ["breakdown", "breakdown", "compare", "ranking", "history", "search", "reject", "accounts", "unlink", "help", "categories"]);
+  assert.deepEqual(api.posts, ["breakdown", "breakdown", "compare", "ranking", "history", "search", "reject", "accounts", "unlink", "help", "categories", "refresh"]);
   assert.deepEqual(api.waits, [1250]);
   assert.equal(api.reads(), 2);
   assert.equal(api.logs.filter(s => s.includes("スキップ")).length, 5);
-  assert.equal(api.logs.at(-1), "登録確認 15/15");
+  assert.equal(api.logs.at(-1), "登録確認 16/16");
 });
 
-test("upgrade ten commands by changing total and adding five reports", async t => {
-  const old = structuredClone(all.filter(c => !["breakdown", "compare", "ranking", "history", "search"].includes(c.name)));
-  old.find(c => c.name === "total").options.pop();
+test("upgrade fifteen commands by adding only refresh", async t => {
+  const old = all.filter(c => c.name !== "refresh");
   const api = setup(t, old);
   await api.run();
-  assert.deepEqual(api.posts, ["total", "breakdown", "compare", "ranking", "history", "search"]);
-  assert.equal(api.logs.at(-1), "登録確認 15/15");
+  assert.deepEqual(api.posts, ["refresh"]);
+  assert.equal(api.logs.at(-1), "登録確認 16/16");
 });
 
 test("unchanged commands need no writes", async t => {
@@ -80,8 +79,8 @@ test("403 is reported without retry", async t => {
   assert.deepEqual(api.waits, []);
 });
 
-test("final check detects missing categories even with fifteen entries", async t => {
+test("final check detects missing refresh even with sixteen entries", async t => {
   const api = setup(t, [...all.slice(0, -1), { ...all.at(-1), name: "other" }], [], false);
   await assert.rejects(api.run(), /失敗/);
-  assert.equal(api.logs.at(-1), "登録確認 14/15");
+  assert.equal(api.logs.at(-1), "登録確認 15/16");
 });
