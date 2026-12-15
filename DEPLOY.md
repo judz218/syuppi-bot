@@ -121,14 +121,14 @@ npm.cmd exec -- wrangler d1 execute syuppi-expenses-prod --remote --config .\wra
 
 ## 6. 定期処理を開始して確認する
 
-`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、新しく投稿した出費だけに登録返信が来ることを確認します。初回の正常な取得後には最新の終了月またはその比較前月に有効な出費があるグループについて、終了月のレポートが作成されます。過去ログの取得位置はステップ5から引き継ぎます。
+`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、Bot に「リアクションの追加」を許可し、新しい出費投稿に ✅ と月累計の返信が付くことを確認します。カテゴリを指定した場合だけカテゴリ累計も表示されます。初回の正常な取得後には最新の終了月またはその比較前月に有効な出費があるグループについて、終了月のレポートが作成されます。過去ログの取得位置はステップ5から引き継ぎます。
 
 ```powershell
 npm.cmd exec -- wrangler deploy --config .\wrangler.production.toml
 npm.cmd exec -- wrangler tail --config .\wrangler.production.toml
 ```
 
-Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、過去ログへの登録返信が出ていないことを確認します。それから `AI_DAILY_LIMIT = "5"` に設定して再デプロイし、一般ユーザーが「? 今月いくら使った？」と投稿します。グループごとの上限は `AI_GROUP_DAILY_LIMIT`（標準5回）で設定できます。返信の件数と集計を確認し、使用量に余裕があれば標準値20を目安に調整できます。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、過去ログに ✅ や登録返信が付いていないことを確認します。それから `AI_DAILY_LIMIT = "5"` に設定して再デプロイし、一般ユーザーが「? 今月いくら使った？」と投稿します。グループごとの上限は `AI_GROUP_DAILY_LIMIT`（標準5回）で設定できます。返信の件数と集計を確認し、使用量に余裕があれば標準値20を目安に調整できます。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 
 Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboard の Neurons を確認します。初期の数日は登録直後と質問時の実行を見比べます。CPU 上限に近い場合は `SYNC_PAGE_SIZE` を1～25の範囲で下げ、1回のページを小さくします。AI のみ停止したい場合は `AI_DAILY_LIMIT = "0"` で再デプロイします。ローカル計測と上限は [STATUS.md](STATUS.md) に記載しています。[Workers の上限](https://developers.cloudflare.com/workers/platform/limits/) [D1 の使用量](https://developers.cloudflare.com/d1/platform/pricing/)
 

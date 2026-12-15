@@ -436,13 +436,14 @@ test("古い登録済み投稿の個別確認は件数上限で進み、未登�
 
 const tick = (env, time) => worker.scheduled({ scheduledTime: time }, env);
 
-function recordDiscordWrites({ onPost } = {}) {
+function recordDiscordWrites({ onPost, onPut } = {}) {
   const attempts = [];
   const delivered = new Map();
   const put = [];
   const write = async (url, options) => {
     if (options.method === "PUT") {
       put.push(url.pathname);
+      if (onPut) return onPut();
       return new Response(null, { status: 204 });
     }
     assert.equal(options.method, "POST");
@@ -465,7 +466,7 @@ function recordDiscordWrites({ onPost } = {}) {
 const readNotices = kind => db.prepare("SELECT * FROM discord_notifications WHERE kind = ? ORDER BY notice_key")
   .bind(kind).all().then(({ results }) => results);
 
-test("定期処理は複数行と過去日付に1回返信し、編集後の明細を別の版として通知する", async t => {
+test("定期処理は複数行と過去日付に1回返信し、編集後の累計を別の版として通知する", async t => {
   const time = Date.parse("2027-02-10T00:00:00Z");
   const past = messageAt(time - 5000, "2027/1/10 既存 趣味 200");
   const listing = [past];
@@ -482,20 +483,37 @@ test("定期処理は複数行と過去日付に1回返信し、編集後の明�
   const replies = written.attempts.filter(payload => payload.message_reference);
   assert.equal(replies.length, 1);
   assert.equal(replies[0].message_reference.message_id, message.id);
-  assert.match(replies[0].content, /2027-02-10｜アイス カフェ｜趣味費｜300円/);
-  assert.match(replies[0].content, /2027-01-30｜夕食｜趣味費｜100円（2027-01の趣味費累計 300円）/);
-  assert.match(replies[0].content, /パン｜その他｜50円\n/);
-  assert.match(replies[0].content, /2027-01の累計 300円/);
-  assert.match(replies[0].content, /2027-02の累計 350円/);
+  assert.equal(replies[0].content, "2027-01の累計：**300円**\n趣味費の累計：300円\n\n今月の累計：**350円**\n趣味費の累計：300円");
+  assert.equal(written.put.length, 1);
+  assert.ok(written.put[0].endsWith("/" + message.id + "/reactions/%E2%9C%85/@me"));
 
   listing[1] = { ...message, content: "2027/1/30 ランチ 交際 150", edited_timestamp: new Date(time + 600_000).toISOString() };
   await tick(env, time + 1_200_000);
   await tick(env, time + 1_500_000);
   const allReplies = written.attempts.filter(payload => payload.message_reference);
   assert.equal(allReplies.length, 2);
-  assert.match(allReplies[1].content, /修正しました[\s\S]*ランチ｜交際費｜150円/);
-  assert.match(allReplies[1].content, /2027-02の累計 0円/);
+  assert.equal(allReplies[1].content, "出費を修正しました。\n2027-01の累計：**350円**\n交際費の累計：150円\n\n今月の累計：**0円**");
+  listing[1] = { ...message, content: "取り消し", edited_timestamp: new Date(time + 1_600_000).toISOString() };
+  await tick(env, time + 2_700_000);
+  assert.equal(written.attempts.filter(p => p.message_reference).at(-1).content, "出費を取り消しました。\n2027-01の累計：**200円**");
+  assert.equal(written.put.length, 2);
   assert.ok((await readNotices("registration")).every(row => row.state === "sent"));
+});
+
+test("リアクションが拒否されても保存し、同じ月の指定カテゴリは一度だけ返信する", async t => {
+  const time = Date.parse("2027-02-10T00:00:00Z");
+  const listing = [];
+  const writes = recordDiscordWrites({ onPut: () => Response.json({}, { status: 403 }) });
+  mockDiscord(t, listing, writes);
+  const env = envFor(db);
+  await tick(env, time);
+  listing.push(messageAt(time + 1, "カット 美容 1200\nネイル 美容 500\nパン 100"));
+  await tick(env, time + 300_000);
+  await tick(env, time + 600_000);
+  assert.equal((await getExpenseSummary(db)).total, 1800);
+  assert.equal(writes.put.length, 1);
+  assert.deepEqual(writes.attempts.map(p => p.content), ["今月の累計：**1,800円**\n美容費の累計：1,700円"]);
+  assert.equal((await readNotices("registration"))[0].state, "sent");
 });
 
 test("過去ログ取り込みは無通知で、空チャンネル監視開始後の初回新着は登録通知する", async t => {
@@ -512,6 +530,7 @@ test("過去ログ取り込みは無通知で、空チャンネル監視開始�
   listing.length = 0;
   await tick(env, time);
   assert.ok(written.attempts.every(payload => !payload.embeds?.[0].description.includes(secondUser)));
+  assert.deepEqual(written.put, []);
   listing.push(messageAt(time + 1000, "2026/1/1 新規 10"));
   await tick(env, time + 300_000);
   assert.equal(written.attempts.filter(payload => payload.message_reference).length, 1);
@@ -838,7 +857,7 @@ test("AI障害と返信失敗の後もAIは再実行せず、通常の出費登�
   listing.push(messageAt(time + 450_000, "紅茶 150"));
   await tick(env, time + 600_000);
   assert.equal((await getExpenseSummary(db)).total, 150);
-  assert.ok(writes.attempts.some(post => post.content?.includes("出費を登録しました")));
+  assert.ok(writes.attempts.some(post => post.content === "今月の累計：**150円**"));
   await tick(env, time + 900_000);
   assert.equal(calls, 1);
   const [sent] = await readQuestions();
@@ -888,12 +907,12 @@ test("質問の保存に失敗したページは出費登録と通知を保っ�
   await tick({ ...env, DB: failedDb }, time + 300_000);
   assert.equal((await readState()).last_message_id, old.id);
   assert.equal((await getExpenseSummary(db)).total, 50);
-  assert.equal(writes.attempts.filter(post => post.content?.includes("出費を登録しました")).length, 1);
+  assert.equal(writes.attempts.filter(post => post.content === "今月の累計：**50円**").length, 1);
   assert.deepEqual(await readQuestions(), []);
   await tick(env, time + 600_000);
   assert.equal((await readQuestions())[0].state, "sent");
   assert.equal((await getExpenseSummary(db)).total, 50);
-  assert.equal(writes.attempts.filter(post => post.content?.includes("出費を登録しました")).length, 1);
+  assert.equal(writes.attempts.filter(post => post.content === "今月の累計：**50円**").length, 1);
 });
 
 test("過去ログから登録返信と超過通知を経て、編集・削除後の計算でAIの質問に返信する", async t => {
@@ -917,7 +936,7 @@ test("過去ログから登録返信と超過通知を経て、編集・削除�
   listing.push(expense);
   await tick(env, time + 300_000);
   assert.ok(writes.attempts.some(post => post.message_reference?.message_id === expense.id
-    && /買い物｜その他｜180円/.test(post.content)));
+    && post.content === "今月の累計：**180円**"));
   assert.ok(writes.attempts.some(post => /前月合計を超えました/.test(post.content)));
 
   listing[1] = { ...expense, edited_timestamp: new Date(time + 1_190_000).toISOString(), content: "買い物 30" };
@@ -992,7 +1011,8 @@ test("古い版の登録通知と削除済み投稿の質問は送信しない",
   await tick(env, time + 1_500_000);
   const outputs = writes.attempts.filter(post => post.message_reference);
   assert.equal(outputs.length, 1);
-  assert.match(outputs[0].content, /パン｜その他｜60円/);
+  assert.equal(outputs[0].content, "出費を修正しました。\n今月の累計：**60円**");
+  assert.equal(writes.put.length, 1);
   assert.deepEqual((await readNotices("registration")).map(row => row.state), ["skipped", "sent"]);
   const [deleted] = await readQuestions();
   assert.equal(deleted.state, "failed");
@@ -1122,7 +1142,7 @@ test("/sync は定期処理と排他で新着を1回登録・通知し、連続�
       replies.push(JSON.parse(options.body).content);
       return Response.json({});
     }
-    if (options.method === "POST") return writes.write(target, options);
+    if (options.method === "POST" || options.method === "PUT") return writes.write(target, options);
     listCount++;
     enter();
     await resume;
@@ -1144,6 +1164,7 @@ test("/sync は定期処理と排他で新着を1回登録・通知し、連続�
   assert.equal(listCount, 1);
   assert.deepEqual(replies.map(reply => /60秒/.test(reply)), [true, false, true]);
   assert.equal(writes.attempts.length, 1);
+  assert.equal(writes.put.length, 1);
   assert.equal((await getExpenseSummary(db)).total, 250);
 });
 
@@ -1427,7 +1448,7 @@ test("累計・前月超過・月末レポートは連携グループで合算�
   listing.push(messageAt(commandTime + 1000, "映画 200", secondUser), messageAt(commandTime + 1001, "食材 160"));
   for (let i = 1; i <= 6; i++) await tick(env, commandTime + i * 300_000);
   const registration = writes.attempts.find(post => post.message_reference?.message_id === listing[2].id);
-  assert.match(registration.content, /2027-05の累計 360円/);
+  assert.equal(registration.content, "今月の累計：**360円**");
   const alerts = () => writes.attempts.filter(post => post.content?.includes("前月合計を超えました"));
   assert.equal(alerts().length, 1);
   assert.match(alerts()[0].content, /今月 360円｜前月 250円/);
