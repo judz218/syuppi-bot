@@ -17,6 +17,8 @@ function definition(command) {
       description: option.description,
       required: option.required ?? false,
       autocomplete: option.autocomplete ?? false,
+      min_value: option.min_value,
+      max_value: option.max_value,
       min_length: option.min_length,
       max_length: option.max_length,
       choices: (option.choices ?? []).map(({ name, value }) => ({ name, value }))

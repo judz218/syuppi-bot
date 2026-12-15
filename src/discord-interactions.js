@@ -2,11 +2,11 @@ import { categoryAliases, defaultCategory } from "./categories.js";
 import { discordApi, validId } from "./discord.js";
 import { syncDiscord } from "./discord-sync.js";
 import { createLinkEligibility } from "./discord-link-eligibility.js";
-import { answerExpenseQuestion } from "./expense-question-answer.js";
+import { slashReport } from "./slash-reports.js";
 import { sendExpenseNotifications } from "./expense-notifications.js";
 import { prepareAnswer } from "./expense-questions.js";
 import { householdHelp, householdScope, processHouseholdInteraction } from "./households.js";
-import { totalPeriods, slashCommands } from "./slash-commands.js";
+import { reportCommands, slashCommands } from "./slash-commands.js";
 import { withSyncGate } from "./sync-gate.js";
 import { questionText } from "./question-intent.js";
 import { postponeDiscord } from "./notification-store.js";
@@ -65,15 +65,20 @@ function commandArgument(data) {
   const command = commandsByName.get(data?.name);
   if (!command || data.type !== 1) return null;
   const options = data.options ?? [];
-  if (!Array.isArray(options) || options.length > 1) return null;
-  const expected = command.options?.[0];
-  if (!options.length) return expected?.required ? null : { value: null };
-  const [option] = options;
-  if (!expected || option?.name !== expected.name || option.type !== expected.type) return null;
-  const { value } = option;
-  if (expected.type === 6 ? !validId(value) : typeof value !== "string") return null;
-  if (expected.choices && !totalPeriods.some(period => period.value === value)) return null;
-  return { value };
+  if (!Array.isArray(options)) return null;
+  const args = Object.create(null);
+  for (const option of options) {
+    const expected = command.options?.find(field => field.name === option?.name);
+    if (!expected || option.type !== expected.type || option.name in args) return null;
+    const { value, type } = option;
+    if (type === 6 && !validId(value)) return null;
+    if (type === 3 && (typeof value !== "string" || !value.trim() || (expected.max_length && value.length > expected.max_length))) return null;
+    if (type === 4 && (!Number.isInteger(value) || value < expected.min_value || value > expected.max_value)) return null;
+    if (expected.choices && !expected.choices.some(choice => choice.value === value)) return null;
+    args[option.name] = value;
+  }
+  if (command.options?.some(field => field.required && !(field.name in args))) return null;
+  return args;
 }
 
 async function runCommand(env, interaction, argument) {
@@ -92,17 +97,17 @@ async function runCommand(env, interaction, argument) {
   }
   const postedAt = Number(BigInt(id) >> 22n) + 1_420_070_400_000;
   const job = { id, channel_id: channel, user_id: user.id, posted_at: postedAt };
-  if (name === "ask" || name === "total") {
+  if (name === "ask" || reportCommands.some(command => command.name === name)) {
     const members = async () => JSON.stringify((await householdScope(env.DB, channel, user.id)).users);
     job.household_members = await members();
     const result = name === "ask"
-      ? await prepareAnswer(env, { ...job, question: questionText(`?${argument}`, env.DISCORD_BOT_TOKEN?.trim()) }, now)
-      : { answer: await answerExpenseQuestion(env.DB, { operation: "total", period: argument ?? "this_month" }, job) };
+      ? await prepareAnswer(env, { ...job, question: questionText(`?${argument.question}`, env.DISCORD_BOT_TOKEN?.trim()) }, now)
+      : { answer: await slashReport(env.DB, name, argument, job) };
     return result.issue || job.household_members === await members() ? result.answer
       : "紐づけが変更されました。もう一度お試しください。";
   }
   try {
-    const result = await processHouseholdInteraction(env.DB, { ...job, operation: name, target_id: argument },
+    const result = await processHouseholdInteraction(env.DB, { ...job, operation: name, target_id: argument.user ?? null },
       now, name === "link" ? createLinkEligibility(env) : null);
     if (!result.invite) return result.commandReply;
     await sendExpenseNotifications(env, { channel }, now, false, `command:${id}`);
@@ -128,14 +133,15 @@ async function completeInteraction(env, interaction, argument, expiresAt) {
     content = failure;
   }
   const url = `${discordApi}/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`;
-  const message = { content, allowed_mentions: noMentions };
+  const message = { content: typeof content === "string" ? content : content.content, allowed_mentions: noMentions };
   const options = { method: "PATCH", redirect: "error" };
-  if (content.length > 2000) {
-    message.content = "回答を添付しました。";
-    message.attachments = [{ id: 0, filename: "accounts.txt" }];
+  if (content.attachment || message.content.length > 2000) {
+    const filename = interaction.data.name === "accounts" ? "accounts.txt" : "expenses.txt";
+    if (!content.attachment) message.content = "回答を添付しました。";
+    message.attachments = [{ id: 0, filename }];
     options.body = new FormData();
     options.body.set("payload_json", JSON.stringify(message));
-    options.body.set("files[0]", new Blob([content], { type: "text/plain;charset=UTF-8" }), "accounts.txt");
+    options.body.set("files[0]", new Blob([content.attachment ?? content], { type: "text/plain;charset=UTF-8" }), filename);
   } else {
     options.headers = { "Content-Type": "application/json" };
     options.body = JSON.stringify(message);
@@ -186,6 +192,6 @@ export async function handleInteraction(request, env, ctx) {
     );
     return reply([...rows, "", `カテゴリを省略すると「${defaultCategory}」になります。`].join("\n"));
   }
-  ctx.waitUntil(completeInteraction(env, interaction, argument.value, signed.expiresAt));
+  ctx.waitUntil(completeInteraction(env, interaction, argument, signed.expiresAt));
   return Response.json({ type: 5, data: { flags: ephemeral } });
 }

@@ -1,7 +1,7 @@
 import { validId } from "./discord.js";
 
 const requestLifetime = 24 * 60 * 60 * 1000;
-const consent = "承認すると、紐づけ後のグループ全員が互いの過去の出費を含む集計を参照できます。";
+const consent = "承認すると、紐づけ後のグループ全員が互いの過去の出費を含む集計と明細を参照できます。";
 export const householdHelp = {
   embeds: [{
     fields: [
@@ -18,10 +18,13 @@ export const householdHelp = {
       {
         name: "出費を確認する",
         value: [
-          "`/total` 指定期間の合計を確認する（省略時は今月）",
-          "`/ask` 出費について質問する",
-          "例　`/ask question:今月いくら使った？`",
-          "`? 今月いくら使った？` 投稿で質問する",
+          "`/total` 期間・カテゴリ別の合計を見る",
+          "`/breakdown` カテゴリ別の金額と割合を見る",
+          "`/compare` 2か月を比較する（標準は今月と先月）",
+          "`/ranking` 品目別の合計を見る（標準は上位5件）",
+          "`/history` 月別の推移を見る（標準は直近6か月）",
+          "`/search` 品目・期間・カテゴリで明細を探す",
+          "`/ask` AIに質問する（有効時のみ）",
           "`/help` または `!help` 使い方を表示する"
         ].join("\n")
       },

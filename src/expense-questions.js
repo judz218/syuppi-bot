@@ -22,12 +22,14 @@ function quotaError(error) {
 }
 
 export async function prepareAnswer(env, job, now) {
+  const limit = dailyLimit(env.AI_DAILY_LIMIT, 0);
+  const groupLimit = dailyLimit(env.AI_GROUP_DAILY_LIMIT, 5);
+  if (!limit || !groupLimit) {
+    return { answer: "AI質問は無効です。集計には `/total` `/breakdown` `/compare` `/ranking` `/history` `/search` を使えます。", issue: "disabled" };
+  }
   if (job.question === null) return { answer: clarifyQuestion, issue: "input" };
   if (typeof env.AI?.run !== "function") return { answer: unavailable, issue: "unavailable" };
-  const limit = dailyLimit(env.AI_DAILY_LIMIT, 20);
-  if (limit === 0) return { answer: unavailable, issue: "disabled" };
   const day = new Date(now).toISOString().slice(0, 10);
-  const groupLimit = dailyLimit(env.AI_GROUP_DAILY_LIMIT, 5);
   if (!await reserveAiCall(env.DB, day, limit, groupLimit, job.channel_id, job.user_id)) {
     return { answer: quotaReached, issue: "quota" };
   }

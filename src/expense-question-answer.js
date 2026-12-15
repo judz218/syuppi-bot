@@ -12,7 +12,7 @@ const yen = total => `${yenFormat.format(total)}円`;
 const signedYen = amount => `${amount > 0 ? "+" : ""}${yen(amount)}`;
 const noData = "該当する出費データはありません（合計0円）。";
 
-function dateRange(period, day) {
+export function dateRange(period, day) {
   const month = day.slice(0, 7);
   const year = Number(day.slice(0, 4));
   if (typeof period === "object") {

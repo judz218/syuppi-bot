@@ -202,7 +202,7 @@ test("前月が空または0円相当なら増減率はnullで、同額は超過
 });
 
 const envFor = database => ({
-  DB: database, DISCORD_BOT_TOKEN: "mock", DISCORD_CHANNEL_ID: channelId
+  DB: database, AI_DAILY_LIMIT: "20", DISCORD_BOT_TOKEN: "mock", DISCORD_CHANNEL_ID: channelId
 });
 
 function messageAt(time, content, userId = firstUser) {
@@ -1095,7 +1095,7 @@ function checkHelp(data) {
   assert.match(record, /`（日付） 品目 （カテゴリ） 金額`.*括弧内は省略/s);
   assert.ok(record.includes("`/categories`"));
   assert.ok(record.includes("`カフェ 800`"));
-  for (const name of ["sync", "ask", "total", "link", "accept", "reject", "accounts", "unlink", "help"]) {
+  for (const name of ["sync", "ask", "total", "breakdown", "compare", "ranking", "history", "search", "link", "accept", "reject", "accounts", "unlink", "help"]) {
     assert.ok([record, review, accounts].some(value => value.split("\n").some(line => line.startsWith("`/" + name + "` "))));
   }
   assert.match(accounts, /24時間.*申請先.*投稿権限.*全員.*過去の出費.*集計/s);
@@ -1187,6 +1187,93 @@ test("/sync は定期処理と排他で新着を1回登録・通知し、連続�
   assert.equal((await getExpenseSummary(db)).total, 250);
 });
 
+async function reportFixture(t) {
+  const now = Date.parse("2027-05-31T15:05:00Z"); // June 1 in Tokyo
+  t.mock.method(Date, "now", () => now);
+  const { env, command, invoke } = await interactionFixture();
+  delete env.AI_DAILY_LIMIT;
+  let aiCalls = 0;
+  env.AI = { run() { aiCalls++; throw new Error("unexpected AI call"); } };
+  let result;
+  t.mock.method(globalThis, "fetch", async (url, { method, body }) => {
+    assert.equal(method, "PATCH");
+    assert.ok(url.endsWith("/messages/@original"));
+    const multipart = body instanceof FormData;
+    const data = JSON.parse(multipart ? body.get("payload_json") : body);
+    assert.deepEqual(data.allowed_mentions.parse, []);
+    result = { content: data.content, file: multipart ? await body.get("files[0]").text() : null };
+    return Response.json({});
+  });
+  async function run(name, args = {}) {
+    result = null;
+    const options = Object.entries(args).map(([name, value]) => ({ name, value, type: typeof value === "number" ? 4 : 3 }));
+    const { payload, done } = await invoke(command(name, options));
+    assert.equal(payload.data.flags, 64);
+    await done;
+    assert.equal(aiCalls, 0);
+    if (payload.type === 4) return payload.data;
+    assert.ok(result);
+    return result;
+  }
+  return { run, now, env };
+}
+
+test("直接集計は日本時間の月境界と現在の紐づけを反映し、AIを使わない", async t => {
+  const { run, now, env } = await reportFixture(t);
+  env.AI_DAILY_LIMIT = "5";
+  await save(messageAt(now - 1000, "映画 趣味 1200\nパン 300"),
+    messageAt(now - 2000, "映画 趣味 500", secondUser),
+    messageAt(now - 3000, "映画 趣味 999", thirdAccount),
+    messageAt(now - 600000, "映画 趣味 1000"));
+  assert.equal((await run("total")).content, "合計 **1,500円**");
+  await commands([[1, firstUser, `!link ${mention(secondUser)}`], [2, secondUser, "!accept"]]);
+  assert.equal((await run("total", { category: "趣味費", period: "all" })).content, "合計 **2,700円**");
+  assert.equal((await run("breakdown")).content, "合計 **2,000円**\n趣味費　1,700円（85%）\nその他　300円（15%）");
+  assert.match((await run("compare")).content, /2027-06.*2,000円.*\n2027-05.*1,000円.*\n差額 \+1,000円.*\+100%/);
+  assert.match((await run("compare", { month: "2027-05", base: "2027-06" })).content, /-1,000円.*-50%/);
+  assert.match((await run("compare", { month: "2027-05" })).content, /2027-04.*データなし\n比較できません/);
+  assert.equal((await run("ranking", { limit: 1 })).content, "1位　映画　**1,700円**");
+  const history = (await run("history")).content.split("\n");
+  assert.equal(history.length, 7);
+  assert.equal(history[1], "2027-01　0円");
+  assert.equal(history.at(-1), "2027-06　2,000円");
+  assert.match((await run("search", { item: "映", category: "趣味費", period: "this_month" })).content, /^2件　合計 \*\*1,700円/);
+  await commands([[3, firstUser, "!unlink"]]);
+  assert.match((await run("search")).content, /^2件　合計 \*\*1,500円/);
+});
+
+test("検索は全件合計と添付を返し、ランキングは標準5件", async t => {
+  const { run, now } = await reportFixture(t);
+  await save(messageAt(now - 1, Array.from({ length: 12 }, (_, i) => "書籍" + i + " 趣味 100").join("\n")));
+  const { content, file } = await run("search", { item: "書籍" });
+  assert.match(content, /^12件　合計 \*\*1,200円/);
+  assert.equal(content.split("\n").length, 12);
+  assert.equal(file.split("\n").length, 12);
+  assert.equal((await run("ranking")).content.split("\n").length, 5);
+  assert.match((await run("search", { period: "last_year" })).content, /0件　合計 \*\*0円/);
+});
+
+test("検索添付は500件まで、件数と合計は全件を対象にする", async t => {
+  const { run, now } = await reportFixture(t);
+  await save(...[0, 1, 2].map(i => messageAt(now - 10 + i, "本 100\n".repeat(167))));
+  const { content, file } = await run("search");
+  assert.match(content, /^501件　合計 \*\*50,100円\*\*\n新しい順に500件/);
+  assert.equal(file.split("\n").length, 500);
+});
+
+test("空の集計・不正な選択肢・標準で無効なAIを案内する", async t => {
+  const { run, env } = await reportFixture(t);
+  for (const name of ["total", "ranking", "history", "breakdown"]) {
+    assert.match((await run(name)).content, /該当する出費はありません/);
+  }
+  assert.match((await run("compare", { month: "2027-13" })).content, /YYYY-MM/);
+  assert.match((await run("total", { category: "不明" })).content, /入力欄/);
+  assert.match((await run("ranking", { limit: 26 })).content, /入力欄/);
+  assert.match((await run("ask", { question: "今月は？" })).content, /無効.*\/total/);
+  env.AI_DAILY_LIMIT = "0";
+  assert.match((await run("ask", { question: "今月は？" })).content, /無効.*\/search/);
+});
+
 test("/ask の再送はAIを二重消費せず、/total とともに本人の集計を非公開で返す", async t => {
   const { env, command, invoke } = await interactionFixture();
   const now = Date.now();
@@ -1207,7 +1294,8 @@ test("/ask の再送はAIを二重消費せず、/total とともに本人の集
   await Promise.all(results.map(result => result.done));
   assert.equal(calls, 1);
   assert.equal(replies.length, 2);
-  assert.ok(replies.every(content => /合計 123円/.test(content)));
+  assert.ok(replies.some(content => /合計 123円/.test(content)));
+  assert.ok(replies.includes("合計 **123円**"));
 });
 
 test("/link の公開案内後にテキストとスラッシュの両方で同じ申請を操作できる", async t => {

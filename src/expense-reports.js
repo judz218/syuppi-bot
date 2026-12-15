@@ -125,6 +125,18 @@ export async function rankExpenseItems(db, filters, { order, limit }) {
   return results.map(row => ({ item: row.item, total: addYen(0, row.total) }));
 }
 
+export async function searchExpenses(db, filters) {
+  const { where, values } = expenseFilter(filters);
+  const { results } = await db.prepare(`
+    SELECT expense_date AS day, item, category, amount,
+      count(*) OVER () AS matches, sum(amount) OVER () AS total
+    FROM expenses WHERE ${where}
+    ORDER BY expense_date DESC, posted_at DESC, message_id DESC, line_number
+    LIMIT 500
+  `).bind(...values).all();
+  return { rows: results, count: results[0]?.matches ?? 0, total: addYen(0, results[0]?.total ?? 0) };
+}
+
 export function shiftMonth(month, offset) {
   const date = requireDay(`${month}-01`);
   date.setUTCMonth(date.getUTCMonth() + offset);

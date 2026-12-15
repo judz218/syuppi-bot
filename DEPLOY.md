@@ -72,7 +72,7 @@ database_name = "syuppi-expenses-prod"
 database_id = "発行された本番D1のID"
 ```
 
-初回の準備中は AI を無効にします。［ai］の `AI` バインディングは Workers AI 用です。本番で使うモデルが Free 対応か、稼働直前に公式料金表で確認してください。HTTP ルートやカスタムドメインは設定しません。[Workers AI バインディング](https://developers.cloudflare.com/workers-ai/get-started/workers-wrangler/) [公式料金表](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+標準運用では AI を無効にします。［ai］の `AI` バインディングは Workers AI 用です。本番で使うモデルが Free 対応か、稼働直前に公式料金表で確認してください。HTTP ルートやカスタムドメインは設定しません。[Workers AI バインディング](https://developers.cloudflare.com/workers-ai/get-started/workers-wrangler/) [公式料金表](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 
 ```powershell
 npm.cmd exec -- wrangler d1 info syuppi-expenses-prod --config .\wrangler.production.toml
@@ -128,7 +128,7 @@ npm.cmd exec -- wrangler deploy --config .\wrangler.production.toml
 npm.cmd exec -- wrangler tail --config .\wrangler.production.toml
 ```
 
-Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、過去ログに ✅ や登録返信が付いていないことを確認します。それから `AI_DAILY_LIMIT = "5"` に設定して再デプロイし、一般ユーザーが「? 今月いくら使った？」と投稿します。グループごとの上限は `AI_GROUP_DAILY_LIMIT`（標準5回）で設定できます。返信の件数と集計を確認し、使用量に余裕があれば標準値20を目安に調整できます。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、過去ログに ✅ や登録返信が付いていないことを確認します。`AI_DAILY_LIMIT = "0"` を維持します。AI 質問を任意で有効にする場合のみ日次上限を正の値に設定します。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 
 Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboard の Neurons を確認します。初期の数日は登録直後と質問時の実行を見比べます。CPU 上限に近い場合は `SYNC_PAGE_SIZE` を1～25の範囲で下げ、1回のページを小さくします。AI のみ停止したい場合は `AI_DAILY_LIMIT = "0"` で再デプロイします。ローカル計測と上限は [STATUS.md](STATUS.md) に記載しています。[Workers の上限](https://developers.cloudflare.com/workers/platform/limits/) [D1 の使用量](https://developers.cloudflare.com/d1/platform/pricing/)
 
@@ -144,8 +144,10 @@ Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboar
 
 ## 8. 稼働中の環境でスラッシュコマンドを有効にする
 
+今回の集計コマンド追加に新しいマイグレーションはありません。`0007` 適用済みの場合は手順1のマイグレーションを省略します。既存の本番設定でも `AI_DAILY_LIMIT = "0"` を確認してください。従来の10種類が登録済みなら `/total` の更新と5種類の新規登録が対象です。
+
 1. セクション7の停止手順に従い、既存の本番 D1 に `0007_discord_interactions.sql` を適用します。セクション3の `--config` 付きマイグレーションコマンドを使い、取得位置と既存データを引き継ぎます。
 2. Discord Developer Portal の General Information で Application ID と Public Key を確認し、本番設定の `[vars]` に `DISCORD_APPLICATION_ID`、`DISCORD_PUBLIC_KEY`、`DISCORD_GUILD_ID`（対象サーバー ID）を設定します。既存の Bot トークンとチャンネル ID は引き続き本番のバインディングを使います。アプリを対象サーバーへ `applications.commands` スコープでインストール済みであることを確認します。[Discord Application Commands](https://docs.discord.com/developers/interactions/application-commands)
 3. 本番設定の先頭で `compatibility_flags = ["fetch_redirect_error"]` を確認します。`workers_dev = true` にするか、Cloudflare のカスタムドメインを割り当て、公開 HTTPS URL を用意します。プレビューURLは無効のままにします。Worker を本番設定でデプロイし、Developer Portal の Interactions Endpoint URL に `https://<Worker のホスト>/interactions` を保存します。Discord の署名付き PING はメンテナンス中でも応答します。[Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) [Discord Interactions](https://docs.discord.com/developers/interactions/receiving-and-responding)
-4. ローカルの `.dev.vars` に対象サーバーとアプリの ID を追加し、既存の対象チャンネル ID と Bot トークンを使って `npm.cmd run register:discord` を実行します。一覧を取得し、未登録・変更済みのコマンドだけを登録します。HTTP 429 では `retry_after` に従い同じリクエストを最大3回再試行します。上限到達時は追加登録を停止します。失敗時は表示されたコマンドと原因を確認して再実行してください。再取得した一覧で「登録確認 10/10」と終了コード0を確認してから次へ進みます。
-5. 本番設定を `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` にして再デプロイします。`/help` の「出費を記録する」欄と `/categories` の本人限定表示、`/total`、通常出費と `/sync` の連打、`/ask`、2アカウントによる申請・承認・解除、対象外チャンネルでの拒否を確認します。5分間隔の稼働後に D1 の書き込み件数と Worker の実行状況を確認します。
+4. ローカルの `.dev.vars` に対象サーバーとアプリの ID を追加し、既存の対象チャンネル ID と Bot トークンを使って `npm.cmd run register:discord` を実行します。一覧を取得し、未登録・変更済みのコマンドだけを登録します。HTTP 429 では `retry_after` に従い同じリクエストを最大3回再試行します。上限到達時は追加登録を停止します。失敗時は表示されたコマンドと原因を確認して再実行してください。再取得した一覧で「登録確認 15/15」と終了コード0を確認してから次へ進みます。
+5. 本番設定を `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` にして再デプロイします。`/total` のカテゴリ指定、`/breakdown` の割合、`/compare` の差額、`/ranking` の順序、`/history` の6か月表示、`/search` の明細と添付が本人だけに表示されることを確認します。`/help`、`/categories`、通常出費と `/sync` の連打、`/ask` の無効案内、2アカウントによる申請・承認・解除、対象外チャンネルでの拒否を確認します。5分間隔の稼働後に D1 の書き込み件数と Worker の実行状況を確認します。
