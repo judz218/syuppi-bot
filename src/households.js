@@ -2,16 +2,52 @@ import { validId } from "./discord.js";
 
 const requestLifetime = 24 * 60 * 60 * 1000;
 const consent = "承認すると、紐づけ後のグループ全員が互いの過去の出費を含む集計を参照できます。";
-const help = [
-  "出費は「日付（省略可） 品目 カテゴリ（省略可） 金額」で入力します。例：昨日 カフェ 趣味 800",
-  "集計の質問は「? 今月いくら使った？」のように投稿します。",
-  "!link @ユーザー ／ !accept [@申請元] ／ !reject [@申請元]",
-  "!accounts ／ !unlink ／ !help",
-  "/sync ／ /ask ／ /total ／ /link ／ /accept ／ /reject ／ /accounts ／ /unlink ／ /help",
-  "申請は24時間有効です。相手にはこのチャンネルへの投稿権限が必要です。",
-  consent
-].join("\n");
-export const householdHelp = help;
+export const householdHelp = {
+  embeds: [{
+    fields: [
+      {
+        name: "出費を記録する",
+        value: [
+          "`（日付） 品目 （カテゴリ） 金額`",
+          "括弧内は省略できます。括弧は入力不要です。",
+          "例　`カフェ 800`、`昨日 カフェ 趣味 800`",
+          "`/sync` 新しい投稿を今すぐ取り込む"
+        ].join("\n")
+      },
+      {
+        name: "出費を確認する",
+        value: [
+          "`/total` 指定期間の合計を確認する（省略時は今月）",
+          "`/ask` 出費について質問する",
+          "例　`/ask question:今月いくら使った？`",
+          "`? 今月いくら使った？` 投稿で質問する",
+          "`/help` または `!help` 使い方を表示する"
+        ].join("\n")
+      },
+      {
+        name: "アカウント管理",
+        value: [
+          "`/link` または `!link @ユーザー` 紐づけを申請する",
+          "`/accept` または `!accept [@申請元]` 申請を承認する",
+          "`/reject` または `!reject [@申請元]` 申請を拒否する",
+          "`/accounts` または `!accounts` 連携中の一覧を見る",
+          "`/unlink` または `!unlink` 自分の紐づけを解除する",
+          "",
+          "申請は24時間有効です。申請先にはこのチャンネルへの投稿権限が必要です。",
+          consent
+        ].join("\n")
+      },
+      {
+        name: "自動通知",
+        value: [
+          "登録返信　新しい出費の登録内容を元の投稿に返信します。",
+          "前月超過　今月の累計が前月の合計を超えると月1回お知らせします。",
+          "月末レポート　月初に前月の合計とカテゴリ別の内訳をお届けします。"
+        ].join("\n")
+      }
+    ]
+  }]
+};
 
 export async function accountList(db, channel, user) {
   const scope = await householdScope(db, channel, user);
@@ -63,7 +99,7 @@ const pending = `SELECT message_id FROM household_commands WHERE channel_id = ?1
 
 async function commandPlan(db, command, now, canLink) {
   const { channel_id: channel, user_id: user, operation, target_id: target, posted_at: posted } = command;
-  if (operation === "help") return { reply: help };
+  if (operation === "help") return { help: true };
   if (operation === "invalid") return { reply: "コマンドの形式を確認してください。使い方は !help で確認できます。" };
 
   if (operation === "link") {
@@ -163,7 +199,7 @@ async function commitPlan(db, command, plan, version, now) {
     INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, message_id, payload, available_at, state)
     SELECT ?, ?, ?, 'registration', ?, ?, ?, ? WHERE ${guard}
   `, `command:${id}`, channel, user, id, JSON.stringify({
-    commandReply: plan.reply ?? null, accounts: plan.accounts, invite: Boolean(plan.request), interaction: Boolean(command.interaction)
+    help: plan.help, commandReply: plan.reply ?? null, accounts: plan.accounts, invite: Boolean(plan.request), interaction: Boolean(command.interaction)
   }), now, command.interaction && !plan.request ? "skipped" : "pending");
   const [result] = await db.batch(statements);
   return result.meta.changes === 1;

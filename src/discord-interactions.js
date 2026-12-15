@@ -18,7 +18,10 @@ const noMentions = { parse: [] };
 const failure = "コマンドを完了できませんでした。時間をおいてお試しください。";
 const commandsByName = new Map(slashCommands.map(command => [command.name, command]));
 const hexBytes = value => Uint8Array.from(value.match(/../g), byte => Number.parseInt(byte, 16));
-const reply = content => Response.json({ type: 4, data: { content, flags: ephemeral, allowed_mentions: noMentions } });
+const reply = message => Response.json({ type: 4, data: {
+  ...(typeof message === "string" ? { content: message } : message),
+  flags: ephemeral, allowed_mentions: noMentions
+} });
 
 async function signedBody(request, publicKey) {
   const timestamp = request.headers.get("X-Signature-Timestamp") ?? "";

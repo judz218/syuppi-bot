@@ -1,4 +1,4 @@
-import { accountList, householdScope } from "./households.js";
+import { accountList, householdHelp, householdScope } from "./households.js";
 import { createDiscordOutput, escapeDiscordText } from "./discord-output.js";
 import { DiscordError, retryableDiscordStatus } from "./discord.js";
 import { compareMonthBreakdown, getMonthBreakdown, lastDayOfMonth, shiftMonth } from "./expense-reports.js";
@@ -64,7 +64,8 @@ async function deliver(db, output, job, day, now) {
   const month = day.slice(0, 7);
   const previous = shiftMonth(month, -1);
   if (job.notice_key.startsWith("command:")) {
-    let { commandReply, accounts, invite, interaction } = JSON.parse(job.payload);
+    let { help, commandReply, accounts, invite, interaction } = JSON.parse(job.payload);
+    if (help) return output.reply(job.message_id, householdHelp, job.notice_key);
     if (invite) {
       const request = await db.prepare(`
         SELECT recipient FROM household_requests WHERE channel_id = ? AND requester = ?

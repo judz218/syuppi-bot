@@ -1063,6 +1063,23 @@ async function interactionFixture() {
   return { env, command, invoke, app, guild };
 }
 
+function checkHelp(data) {
+  assert.equal(data.content, undefined);
+  assert.equal(data.embeds.length, 1);
+  const [embed] = data.embeds;
+  assert.equal(embed.title, undefined);
+  assert.deepEqual(embed.fields.map(f => f.name),
+    ["出費を記録する", "出費を確認する", "アカウント管理", "自動通知"]);
+  const [record, review, accounts, notices] = embed.fields.map(f => f.value);
+  assert.match(record, /`（日付） 品目 （カテゴリ） 金額`.*括弧内は省略/s);
+  assert.ok(record.includes("`カフェ 800`"));
+  for (const name of ["sync", "ask", "total", "link", "accept", "reject", "accounts", "unlink", "help"]) {
+    assert.ok([record, review, accounts].some(value => value.split("\n").some(line => line.startsWith("`/" + name + "` "))));
+  }
+  assert.match(accounts, /24時間.*申請先.*投稿権限.*全員.*過去の出費.*集計/s);
+  assert.match(notices, /登録返信.*前月超過.*月末レポート/s);
+}
+
 test("Interactions は正しい署名のPINGを返し、改変・期限切れ・対象外・投稿権限なしを拒否する", async () => {
   const { env, app, command, invoke } = await interactionFixture();
   const runtime = { ...env, get DB() { assert.fail("D1 accessed"); } };
@@ -1071,7 +1088,10 @@ test("Interactions は正しい署名のPINGを返し、改変・期限切れ・
   assert.equal((await invoke(ping, { runtime, tamper: true })).status, 401);
   assert.equal((await invoke(ping, { runtime, stale: true })).status, 401);
   const help = command("help");
-  assert.match((await invoke(help, { runtime })).payload.data.content, /\/total/);
+  const { data } = (await invoke(help, { runtime })).payload;
+  checkHelp(data);
+  assert.equal(data.flags, 64);
+  assert.deepEqual(data.allowed_mentions.parse, []);
   const denied = [
     { ...help, guild_id: null },
     { ...help, channel: { id: firstUser } },
@@ -1365,7 +1385,10 @@ test("過去ログ、編集済み、Bot、Webhook、対象外チャンネルの�
   );
   assert.equal(createDiscordClient(env).canRead({ ...normal, channel_id: fourthAccount }), false);
   await Promise.all([tick(env, commandTime + 300_000), tick(env, commandTime + 300_000)]);
-  assert.match(writes.attempts[0].content, /出費は/);
+  checkHelp(writes.attempts[0]);
+  assert.equal(writes.attempts[0].message_reference.message_id, normal.id);
+  assert.equal(writes.attempts[0].flags, undefined);
+  assert.equal(writes.attempts[0].allowed_mentions.replied_user, false);
   listing[4] = { ...normal, content: "!unlink", edited_timestamp: new Date(commandTime + 600_000).toISOString() };
   await tick(env, commandTime + 1_200_000);
   listing.pop();
