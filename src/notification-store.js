@@ -9,35 +9,80 @@ const affectedMonths = `
   SELECT json_group_array(DISTINCT substr(expense_date, 1, 7)) FROM previous
 `;
 
-// These statements run inside the same D1 transaction as the expense writes.
-export function registrationNotice(db, message, revision, lines, now) {
+// Both deleted posts and edits use the rows visible immediately before the write.
+function changeStatement(db) {
   return db.prepare(`
     WITH previous AS (${activeLines}), incoming AS (
       SELECT json_extract(value, '$.lineNumber'), json_extract(value, '$.expenseDate'),
         json_extract(value, '$.item'), json_extract(value, '$.category'), json_extract(value, '$.amount')
       FROM json_each(?3)
-    )
-    INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, message_id, payload, available_at)
-    SELECT 'registration:' || message_id || ':' || ?2, channel_id, user_id, 'registration', message_id,
-      json_object('lines', json(?3), 'previousMonths', json((${affectedMonths})), 'edited', ?4), ?5
-    FROM discord_messages
-    WHERE message_id = ?1 AND revision = ?2 AND channel_id = ?6 AND user_id = ?7 AND deleted_at IS NULL AND (
-      EXISTS (SELECT * FROM incoming EXCEPT SELECT * FROM previous)
-      OR EXISTS (SELECT * FROM previous EXCEPT SELECT * FROM incoming)
-    )
-    ON CONFLICT (notice_key) DO NOTHING
-  `).bind(message.id, revision, lines, Number(message.edited_timestamp != null), now, message.channel_id, message.author.id);
+    ), removed AS (SELECT * FROM previous EXCEPT SELECT * FROM incoming),
+       added AS (SELECT * FROM incoming EXCEPT SELECT * FROM previous)
+    INSERT INTO expense_changes(channel_id, message_id, user_id, batch_id, created_at, payload, reaction_due)
+    SELECT channel_id, message_id, user_id, ?4, ?5, json_object(
+      'before', (SELECT count(*) FROM removed),
+      'after', (SELECT count(*) FROM added),
+      'delta', ?6 - (SELECT coalesce(sum(amount), 0) FROM previous),
+      'months', json((${affectedMonths})),
+      'categories', json(?7)
+    ), CASE WHEN json_array_length(?3) > 0 THEN ?5 END
+    FROM discord_messages WHERE message_id = ?1 AND deleted_at IS NULL
+      AND (?2 IS NULL OR (revision = ?2 AND channel_id = ?8 AND user_id = ?9))
+      AND (EXISTS (SELECT 1 FROM added) OR EXISTS (SELECT 1 FROM removed))
+  `);
 }
 
-export function deletionCheck(db, messageId, now) {
-  return db.prepare(`
-    WITH previous AS (${activeLines})
-    INSERT INTO discord_notifications (notice_key, channel_id, user_id, kind, message_id, payload, available_at)
-    SELECT 'deletion:' || message_id, channel_id, user_id, 'overage_check', message_id,
-      json_object('previousMonths', json((${affectedMonths}))), ?2
-    FROM discord_messages WHERE message_id = ?1 AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM previous)
-    ON CONFLICT (notice_key) DO NOTHING
-  `).bind(messageId, now);
+export function registrationNotice(db, message, revision, lines, now, batchId, expenses) {
+  const categories = new Map();
+  let total = 0;
+  for (const line of expenses) {
+    total += line.amount;
+    const month = line.expenseDate.slice(0, 7);
+    if (!categories.has(month)) categories.set(month, new Set());
+    if (line.categorySpecified) categories.get(month).add(line.category);
+  }
+  const months = Array.from(categories, ([month, names]) => [month, [...names]]);
+  return changeStatement(db).bind(message.id, revision, lines, batchId, now, total,
+    JSON.stringify(months), message.channel_id, message.author.id);
+}
+
+export function deletionCheck(db, messageId, now, batchId) {
+  return changeStatement(db).bind(messageId, null, "[]", batchId, now, 0, "[]", null, null);
+}
+
+// Resolve membership after processing account commands. A crash cannot leave a
+// half-converted batch. Each sync contains at most one page plus review slots.
+export async function queueSummaries(db, channel) {
+  const { results } = await db.prepare(`
+    SELECT batch_id FROM expense_changes INDEXED BY expense_changes_batch
+    WHERE channel_id = ? AND batch_id IS NOT NULL
+    GROUP BY batch_id ORDER BY min(id) LIMIT 8
+  `).bind(channel).all();
+  if (!results.length) return;
+  const batches = JSON.stringify(results.map(row => row.batch_id));
+  await db.batch([
+    db.prepare(`
+      WITH changes AS (
+        SELECT c.*, coalesce('g' || m.group_id, c.user_id) AS household
+        FROM expense_changes c LEFT JOIN household_members m
+          ON m.channel_id = c.channel_id AND m.user_id = c.user_id
+        WHERE c.channel_id = ?1 AND c.batch_id IN (SELECT value FROM json_each(?2))
+      )
+      INSERT INTO discord_notifications(notice_key, channel_id, user_id, kind, available_at, payload)
+      SELECT 'summary:' || batch_id || ':' || household, ?1, min(user_id), 'registration', min(created_at),
+        json_group_array(id) FROM changes GROUP BY batch_id, household
+    `).bind(channel, batches),
+    db.prepare("UPDATE expense_changes SET batch_id = NULL WHERE channel_id = ? AND batch_id IN (SELECT value FROM json_each(?))")
+      .bind(channel, batches)
+  ]);
+}
+
+export async function currentChanges(db, job) {
+  const { results } = await db.prepare(`
+    SELECT user_id, payload FROM expense_changes c WHERE id IN (SELECT value FROM json_each(?))
+      AND NOT EXISTS (SELECT 1 FROM expense_changes newer WHERE newer.message_id = c.message_id AND newer.id > c.id)
+  `).bind(job.payload).all();
+  return results.map(row => ({ user: row.user_id, ...JSON.parse(row.payload) }));
 }
 
 export async function queueMonthlyReports(db, channel, month, previousStart, monthEnd, now) {
@@ -112,17 +157,6 @@ export async function reserveHouseholdNotice(db, job, group, users) {
   `).bind(job.notice_key, job.claim_token, JSON.stringify(users), group, job.channel_id,
     job.kind, job.month, job.user_id).first();
   return result !== null;
-}
-
-export async function registrationIsCurrent(db, job) {
-  const row = await db.prepare(`
-    SELECT deleted_at IS NULL AND NOT EXISTS (
-      SELECT 1 FROM discord_notifications
-      WHERE kind = 'registration' AND message_id = ?1 AND notice_key > ?2
-    ) AS current
-    FROM discord_messages WHERE message_id = ?1
-  `).bind(job.message_id, job.notice_key).first();
-  return row?.current === 1;
 }
 
 export async function claimNotice(db, channel, now, noticeKey = null) {

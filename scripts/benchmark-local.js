@@ -92,7 +92,7 @@ async function cycle(rows, label, time) {
 }
 
 async function seed(count) {
-  const tables = ["expenses", "discord_messages", "discord_notifications", "discord_sync", "expense_questions", "expense_ai_usage"];
+  const tables = ["expense_changes", "expenses", "discord_messages", "discord_notifications", "discord_sync", "expense_questions", "expense_ai_usage"];
   await db.batch(tables.map(table => db.prepare(`DELETE FROM ${table}`)));
   const sequence = "WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)";
   await db.batch([
@@ -126,11 +126,21 @@ try {
       return message(snowflakeAt(timestamp), new Date(timestamp).toISOString(), "コーヒー 500");
     });
     await cycle(count, "新着25件と通常通知", now + 900_000);
-    await db.prepare("UPDATE discord_notifications SET state = 'sent' WHERE kind = 'registration'").run();
+    if (usage.discord < syncPageSize + 2) throw new Error("登録リアクションまたは集約通知が不足しています。");
     await cycle(count, "直近と過去を巡回", now + 1_200_000);
     const questionTime = now + 1_300_000;
     listing.unshift(message(snowflakeAt(questionTime), new Date(questionTime).toISOString(), "? 今年一番お金を使った品目は？"));
     await cycle(count, "AI質問と年内品目ランキング", now + 1_500_000);
+    await seed(count);
+    listing = [];
+    env.SYNC_PAGE_SIZE = "5";
+    await cycle(count, "準備", now);
+    listing = Array.from({ length: 5 }, (_, index) => {
+      const timestamp = now + 600_000 - index;
+      return message(snowflakeAt(timestamp), new Date(timestamp).toISOString(), "本 趣味 500");
+    });
+    await cycle(count, "本番初期設定の新着5件", now + 900_000);
+    delete env.SYNC_PAGE_SIZE;
   }
 } finally {
   globalThis.fetch = originalFetch;

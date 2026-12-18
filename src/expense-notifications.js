@@ -2,7 +2,7 @@ import { accountList, householdHelp, householdScope } from "./households.js";
 import { createDiscordOutput } from "./discord-output.js";
 import { DiscordError, retryableDiscordStatus } from "./discord.js";
 import { compareMonthBreakdown, getMonthBreakdown, lastDayOfMonth, shiftMonth } from "./expense-reports.js";
-import { claimNotice, finishNotice, postponeDiscord, queueMonthlyReports, queueOverage, registrationIsCurrent, reserveHouseholdNotice } from "./notification-store.js";
+import { claimNotice, finishNotice, postponeDiscord, queueMonthlyReports, queueOverage, currentChanges, queueSummaries, reserveHouseholdNotice } from "./notification-store.js";
 
 const yenFormat = new Intl.NumberFormat("ja-JP");
 const percentFormat = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 1, signDisplay: "exceptZero" });
@@ -15,24 +15,34 @@ const percent = change => change === null ? "比較不可" : `${percentFormat.fo
 const maxAttempts = 6;
 const recheckMonthly = Symbol("recheck monthly report");
 
-function registrationContent(lines, touchedMonths, totals, edited, currentMonth) {
-  const categories = new Map(touchedMonths.map(month => [month, new Set()]));
-  for (const line of lines) {
-    if (line.categorySpecified) categories.get(line.expenseDate.slice(0, 7)).add(line.category);
+function registrationContent(changes, months, totals, currentMonth) {
+  let added = 0, edited = 0, removed = 0, delta = 0;
+  const categories = new Map(months.map(month => [month, new Set()]));
+  for (const change of changes) {
+    const replaced = Math.min(change.before, change.after);
+    added += change.after - replaced;
+    edited += replaced;
+    removed += change.before - replaced;
+    delta += change.delta;
+    for (const [month, names] of change.categories) {
+      for (const name of names) categories.get(month).add(name);
+    }
   }
-
-  const status = !lines.length ? "出費を取り消しました。" : edited ? "出費を修正しました。" : "";
-  const sections = touchedMonths.map(month => {
-    const label = month === currentMonth ? "今月" : month;
+  const actions = [[added, "登録"], [edited, "修正"], [removed, "削除"]].filter(([n]) => n);
+  const label = actions.length === 1 ? `${actions[0][0]}件の出費を${actions[0][1]}しました`
+    : actions.map(([n, action]) => action + n + "件").join("、");
+  const status = label + "（" + signedYen(delta) + "）";
+  const sections = months.map(month => {
     const summary = totals.get(month);
-    const rows = [`${label}の累計：**${yen(summary?.total ?? 0)}**`];
+    const rows = [(month === currentMonth ? "今月" : month) + "の累計：" + yen(summary?.total ?? 0)];
     for (const category of categories.get(month)) {
-      rows.push(`${category}の累計：${yen(summary?.categories.get(category) ?? 0)}`);
+      rows.push(category.replace(/費$/u, "") + "の累計：" + yen(summary?.categories.get(category) ?? 0));
     }
     return rows.join("\n");
   });
-  const content = [status, sections.join("\n\n")].filter(Boolean).join("\n");
-  return content.length <= 2000 ? { content } : { content: status + "月別累計を添付しました。", attachment: content };
+  const content = status + "\n" + sections.join("\n\n");
+  return content.length <= 2000 ? { content, silent: true }
+    : { content: status + " 月別累計を添付しました。", silent: true, attachment: content };
 }
 
 function overageContent(comparison, day, userId) {
@@ -118,8 +128,15 @@ async function deliver(db, output, job, day, now) {
     return output.sendMessage(overageContent(comparison, day, representative), job.notice_key);
   }
 
-  const { lines = [], previousMonths, edited } = JSON.parse(job.payload);
-  const touchedMonths = [...new Set([...previousMonths, ...lines.map(line => line.expenseDate.slice(0, 7))])].sort();
+  // Legacy deletion checks only drive the overage warning. Never reply to
+  // individual registrations left behind by an older worker.
+  const summary = job.notice_key.startsWith("summary:");
+  if (!summary && job.kind !== "overage_check") return null;
+  const changes = summary ? await currentChanges(db, job) : [];
+  if (summary && (!changes.length || changes.some(change => !household.users.includes(change.user)))) return null;
+  const touchedMonths = summary
+    ? [...new Set(changes.flatMap(c => [...c.months, ...c.categories.map(([key]) => key)]))].sort()
+    : JSON.parse(job.payload).previousMonths;
   const checkOverage = touchedMonths.includes(month) || touchedMonths.includes(previous);
   if (job.kind === "overage_check" && !checkOverage) return null;
   const totals = await getMonthBreakdown(db, checkOverage ? [...touchedMonths, previous, month] : touchedMonths, scope);
@@ -127,21 +144,16 @@ async function deliver(db, output, job, day, now) {
     const comparison = compareMonthBreakdown(totals, month, previous);
     if (comparison.previousHasData && comparison.exceedsPrevious) await queueOverage(db, job, month, now);
   }
-  if (job.kind === "overage_check" || !await registrationIsCurrent(db, job)) return null;
+  if (!summary) return null;
   const latest = await householdScope(db, job.channel_id, job.user_id);
   if (JSON.stringify(latest.users) !== JSON.stringify(household.users)) throw new Error("Household changed during aggregation");
-  const message = registrationContent(lines, touchedMonths, totals, edited, month);
-  // A failed reaction must not change the reply's retry state.
-  const reaction = lines.length && job.attempts === 1
-    ? output.addReaction(job.message_id, "✅").catch(() => {})
-    : null;
-  const [messageId] = await Promise.all([output.reply(job.message_id, message, job.notice_key), reaction]);
-  return messageId;
+  return output.sendMessage(registrationContent(changes, touchedMonths, totals, month), job.notice_key);
 }
 
 export async function sendExpenseNotifications(env, client, now, readyForReport, noticeKey = null) {
   const db = env.DB;
   const day = tokyoDate.format(now);
+  if (!noticeKey) await queueSummaries(db, client.channel);
   if (readyForReport) {
     const month = shiftMonth(day.slice(0, 7), -1);
     await queueMonthlyReports(db, client.channel, month, `${shiftMonth(month, -1)}-01`, lastDayOfMonth(month), now);

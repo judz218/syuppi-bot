@@ -56,7 +56,7 @@ export function messageRevision(message) {
   return `${second}.${fraction.padEnd(9, "0").slice(0, 9)}Z`;
 }
 
-export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
+export async function saveExpenseMessages(db, entries, checkedAt = Date.now(), batchId = crypto.randomUUID()) {
   const statements = [];
   const upserts = [];
   const reviewedAt = new Date(checkedAt).toISOString();
@@ -68,7 +68,7 @@ export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
 
     const lines = JSON.stringify(expenses.map(({ lineNumber, expenseDate, item, category, categorySpecified, amount }) =>
       ({ lineNumber, expenseDate, item, category, categorySpecified, amount })));
-    if (notify) statements.push(registrationNotice(db, message, revision, lines, checkedAt));
+    if (notify) statements.push(registrationNotice(db, message, revision, lines, checkedAt, batchId, expenses));
     statements.push(db.prepare(removeObsoleteLines).bind(message.id, revision, lines,
       message.channel_id, message.author.id, reviewedAt));
     if (expenses.length > 0) {
@@ -82,10 +82,10 @@ export async function saveExpenseMessages(db, entries, checkedAt = Date.now()) {
   return upserts.reduce((total, index) => total + results[index].meta.changes, 0);
 }
 
-export async function markMessageDeleted(db, id, checkedAt, notify = false) {
+export async function markMessageDeleted(db, id, checkedAt, notify = false, batchId = crypto.randomUUID()) {
   const deletedAt = new Date(checkedAt).toISOString();
   await db.batch([
-    ...(notify ? [deletionCheck(db, id, checkedAt)] : []),
+    ...(notify ? [deletionCheck(db, id, checkedAt, batchId)] : []),
     db.prepare("UPDATE discord_messages SET deleted_at = ? WHERE message_id = ? AND deleted_at IS NULL")
       .bind(deletedAt, id),
     db.prepare("UPDATE expenses SET deleted_at = ? WHERE message_id = ? AND deleted_at IS NULL")

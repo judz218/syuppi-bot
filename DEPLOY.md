@@ -121,14 +121,14 @@ npm.cmd exec -- wrangler d1 execute syuppi-expenses-prod --remote --config .\wra
 
 ## 6. 定期処理を開始して確認する
 
-`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、Bot に「リアクションの追加」を許可し、新しい出費投稿に ✅ と月累計の返信が付くことを確認します。カテゴリを指定した場合だけカテゴリ累計も表示されます。初回の正常な取得後には最新の終了月またはその比較前月に有効な出費があるグループについて、終了月のレポートが作成されます。過去ログの取得位置はステップ5から引き継ぎます。
+`wrangler.production.toml` で `SYNC_ENABLED = "true"`、`crons = ["*/5 * * * *"]` に変更します。まず `AI_DAILY_LIMIT = "0"` のままデプロイし、Bot に「リアクションの追加」を許可し、同じ人が複数の出費を同じ同期で登録し、各投稿に ✅ が付き、チャンネルにはメンションもプッシュ通知もない累計が1件だけ届くことを確認します。カテゴリを指定した場合だけカテゴリ累計も表示されます。初回の正常な取得後には最新の終了月またはその比較前月に有効な出費があるグループについて、終了月のレポートが作成されます。過去ログの取得位置はステップ5から引き継ぎます。
 
 ```powershell
 npm.cmd exec -- wrangler deploy --config .\wrangler.production.toml
 npm.cmd exec -- wrangler tail --config .\wrangler.production.toml
 ```
 
-Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、過去ログに ✅ や登録返信が付いていないことを確認します。`AI_DAILY_LIMIT = "0"` を維持します。AI 質問を任意で有効にする場合のみ日次上限を正の値に設定します。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+Cron の設定変更が反映されるまで最大15分かかることがあります。直近の Cron 実行でエラーがないこと、初期取り込みだけの過去ログに ✅ や累計通知が付いていないことを確認します。`AI_DAILY_LIMIT = "0"` を維持します。AI 質問を任意で有効にする場合のみ日次上限を正の値に設定します。[Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 
 Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboard の Neurons を確認します。初期の数日は登録直後と質問時の実行を見比べます。CPU 上限に近い場合は `SYNC_PAGE_SIZE` を1～25の範囲で下げ、1回のページを小さくします。AI のみ停止したい場合は `AI_DAILY_LIMIT = "0"` で再デプロイします。ローカル計測と上限は [STATUS.md](STATUS.md) に記載しています。[Workers の上限](https://developers.cloudflare.com/workers/platform/limits/) [D1 の使用量](https://developers.cloudflare.com/d1/platform/pricing/)
 
@@ -142,11 +142,24 @@ Workers の実行ログと CPU 時間、D1 の Row Metrics、Workers AI Dashboar
 
 [Worker の切り戻し](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/) [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
 
+### 既存環境で累計通知に移行する
+
+- 旧版の同期を停止して進行中の実行が終わったことを確認し、D1 のバックアップを保管します。セクション3の手順で `0008_expense_changes.sql` まで適用してから、新版を停止状態でデプロイします。
+- 旧 `registration:*` の未送信・再試行中・送信中の個別返信は `skipped` に移します。該当する有効な出費は元投稿ごとにリアクションだけを引き継ぎます。既存のコマンド返信・前月超過・月末通知は維持します。適用後は旧版と新版を同時に稼働させないでください。
+- 5分間隔、`SYNC_PAGE_SIZE = "5"` で再開します。編集・削除後の増減と月累計を確認します。権限エラー時は「リアクションの追加」を確認し、キューを削除せず次の試行を待ちます。ローカル計測では毎回25件の新着が続くと日次書き込み枠を超える見込みです。D1 の使用状況を見て調整してください。
+- 送信待ちの確認には次の読み取り専用SQLを使えます。
+
+```sql
+SELECT count(*) AS pending_reactions FROM expense_changes WHERE reaction_due IS NOT NULL;
+SELECT count(*) AS ungrouped_changes FROM expense_changes WHERE batch_id IS NOT NULL;
+SELECT state, count(*) FROM discord_notifications WHERE notice_key GLOB 'summary:*' GROUP BY state;
+```
+
 ## 8. 稼働中の環境でスラッシュコマンドを有効にする
 
-今回の同期改善と `/refresh` 追加に新しいマイグレーションはありません。`0007` 適用済みの場合は手順1のマイグレーションを省略します。既存の本番設定でも `AI_DAILY_LIMIT = "0"` を確認してください。従来の15種類が登録済みなら `/refresh` の追加だけが対象です。
+通知の分離には `0008_expense_changes.sql` の適用が必要です。既存の16コマンドに定義変更はなく、登録済みなら再登録は不要です。既存の本番設定でも `AI_DAILY_LIMIT = "0"` を確認してください。従来の15種類が登録済みなら `/refresh` の追加だけが対象です。
 
-1. セクション7の停止手順に従い、既存の本番 D1 に `0007_discord_interactions.sql` を適用します。セクション3の `--config` 付きマイグレーションコマンドを使い、取得位置と既存データを引き継ぎます。
+1. セクション7の停止手順に従い、既存の本番 D1 の未適用分を `0008_expense_changes.sql` まで適用します。セクション3の `--config` 付きマイグレーションコマンドを使い、取得位置と既存データを引き継ぎます。
 2. Discord Developer Portal の General Information で Application ID と Public Key を確認し、本番設定の `[vars]` に `DISCORD_APPLICATION_ID`、`DISCORD_PUBLIC_KEY`、`DISCORD_GUILD_ID`（対象サーバー ID）を設定します。既存の Bot トークンとチャンネル ID は引き続き本番のバインディングを使います。アプリを対象サーバーへ `applications.commands` スコープでインストール済みであることを確認します。[Discord Application Commands](https://docs.discord.com/developers/interactions/application-commands)
 3. 本番設定の先頭で `compatibility_flags = ["fetch_redirect_error"]` を確認します。`workers_dev = true` にするか、Cloudflare のカスタムドメインを割り当て、公開 HTTPS URL を用意します。プレビューURLは無効のままにします。Worker を本番設定でデプロイし、Developer Portal の Interactions Endpoint URL に `https://<Worker のホスト>/interactions` を保存します。Discord の署名付き PING はメンテナンス中でも応答します。[Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) [Discord Interactions](https://docs.discord.com/developers/interactions/receiving-and-responding)
 4. ローカルの `.dev.vars` に対象サーバーとアプリの ID を追加し、既存の対象チャンネル ID と Bot トークンを使って `npm.cmd run register:discord` を実行します。一覧を取得し、未登録・変更済みのコマンドだけを登録します。HTTP 429 では `retry_after` に従い同じリクエストを最大3回再試行します。上限到達時は追加登録を停止します。失敗時は表示されたコマンドと原因を確認して再実行してください。再取得した一覧で「登録確認 16/16」と終了コード0を確認してから次へ進みます。

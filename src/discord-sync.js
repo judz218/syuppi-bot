@@ -1,4 +1,5 @@
 import { createDiscordClient, isNewer, validId } from "./discord.js";
+import { reactionSender } from "./expense-reactions.js";
 import { parseExpenseLines } from "./expenses.js";
 import { markMessageDeleted, messageRevision, messagesToReview, recentReviews, saveExpenseMessages } from "./expense-store.js";
 import { postponeDiscord } from "./notification-store.js";
@@ -9,7 +10,7 @@ import { enqueueQuestions } from "./question-store.js";
 export const syncPageSize = 25;
 export const reviewLimit = 2;
 
-async function syncNewMessages(db, client, state, now, notifications, botToken, limit) {
+async function syncNewMessages(db, client, state, now, notifications, botToken, limit, batchId, react) {
   const messages = await client.list({ before: state.sweep_before_id, limit });
   const last = state.last_message_id;
   if (state.sweep_high_id === null && last !== null && messages.length > 0 && !isNewer(messages[0].id, last)) return true;
@@ -25,7 +26,9 @@ async function syncNewMessages(db, client, state, now, notifications, botToken, 
     .map(message => ({ message, expenses: parseExpenseLines(message),
       notify: notifications && (last !== null || Date.parse(message.timestamp) > state.notification_since) }));
 
-  await saveExpenseMessages(db, entries, now);
+  await saveExpenseMessages(db, entries, now, batchId);
+  // Persist first. Later cursor, review or command failures must not block confirmation.
+  if (entries.some(entry => entry.notify && entry.expenses.length)) await react(batchId);
   const questions = [];
   const commands = [];
   for (const { message, notify } of entries) {
@@ -63,9 +66,9 @@ async function syncNewMessages(db, client, state, now, notifications, botToken, 
 
 const recentLimit = 3;
 
-async function applyReview(db, client, stored, message, now, notify) {
+async function applyReview(db, client, stored, message, now, notify, batchId) {
   if (message === null) {
-    await markMessageDeleted(db, stored.message_id, now, notify);
+    await markMessageDeleted(db, stored.message_id, now, notify, batchId);
     return "投稿の削除を集計に反映しました。";
   }
   if (!client.canRead(message) || (stored && message.author.id !== stored.user_id)) return null;
@@ -74,11 +77,11 @@ async function applyReview(db, client, stored, message, now, notify) {
   if (stored?.revision === revision) return "出費に変更はありません。";
   if (stored?.revision && stored.revision > revision) return null;
   const expenses = parseExpenseLines(message);
-  await saveExpenseMessages(db, [{ message, expenses, notify }], now);
+  await saveExpenseMessages(db, [{ message, expenses, notify }], now, batchId);
   return expenses.length ? "出費を再確認し、集計に反映しました。" : "有効な出費はありません。集計に反映しました。";
 }
 
-async function reviewMessages(db, client, now, notify, recentOnly) {
+async function reviewMessages(db, client, now, notify, recentOnly, batchId) {
   const pending = await recentReviews(db, client.channel, now, recentLimit);
   if (!recentOnly) {
     pending.push(...await messagesToReview(db, client.channel, true, now, reviewLimit));
@@ -90,7 +93,7 @@ async function reviewMessages(db, client, now, notify, recentOnly) {
     for (const row of pending) {
       checked.push(row.message_id);
       const message = await client.get(row.message_id);
-      if (await applyReview(db, client, row, message, now, notify)) reviewed++;
+      if (await applyReview(db, client, row, message, now, notify, batchId)) reviewed++;
     }
   } finally {
     // Move attempted rows to the back even when a single post repeatedly fails.
@@ -136,7 +139,10 @@ export async function refreshExpense(env, user, id, now) {
   if (!message && !stored) return denied;
   const author = message ? message.author?.id : stored.user_id;
   if (!validId(author) || !await allowed(author)) return denied;
-  return await applyReview(db, client, stored, message, now, true)
+  const batchId = crypto.randomUUID();
+  const result = await applyReview(db, client, stored, message, now, true, batchId);
+  if (result && message) await reactionSender(env, client.channel, now, 1)(batchId);
+  return result
     ?? "投稿内容を確認できませんでした。出費は変更していません。";
 }
 
@@ -158,8 +164,11 @@ export async function syncDiscord(env, now = Date.now(), { notifications = false
   try {
     const configured = Number(env.SYNC_PAGE_SIZE);
     const limit = Number.isInteger(configured) && configured >= 1 && configured <= syncPageSize ? configured : syncPageSize;
-    const readyForReport = await syncNewMessages(db, client, state, now, notifications, env.DISCORD_BOT_TOKEN?.trim(), limit);
-    const reviewed = review ? await reviewMessages(db, client, now, notifications && state.last_message_id !== null, review === "recent") : 0;
+    const batchId = crypto.randomUUID();
+    const react = reactionSender(env, client.channel, now);
+    const readyForReport = await syncNewMessages(db, client, state, now, notifications, env.DISCORD_BOT_TOKEN?.trim(), limit, batchId, react);
+    const reviewed = review ? await reviewMessages(db, client, now, notifications && state.last_message_id !== null, review === "recent", batchId) : 0;
+    if (notifications) await react();
     return { client, readyForReport, reviewed };
   } catch (error) {
     if (error.status !== 429) throw error;

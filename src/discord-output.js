@@ -10,10 +10,11 @@ export function createDiscordOutput(env) {
   if (!token || !validId(channel)) throw new Error("Discord の送信先チャンネルとトークンを確認してください。");
   const url = `${discordApi}/channels/${channel}/messages`;
 
-  async function send({ content, embeds, attachment, notifyUser }, key, reference) {
+  async function send({ content, embeds, attachment, notifyUser, silent }, key, reference) {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)));
     const nonce = Array.from(digest.slice(0, 12), byte => byte.toString(16).padStart(2, "0")).join("");
     const payload = { content, embeds, nonce, enforce_nonce: true, allowed_mentions: { parse: [], replied_user: false } };
+    if (silent) payload.flags = 4096; // SUPPRESS_NOTIFICATIONS
     if (validId(notifyUser)) payload.allowed_mentions.users = [notifyUser];
     if (reference) payload.message_reference = { message_id: reference, channel_id: channel, fail_if_not_exists: true };
     let body = payload;
